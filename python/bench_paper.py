@@ -121,13 +121,17 @@ def solve_class(solver, W, b, image, label, offset, radius, params):
     finally:
         ipopt_common.DIAG = None
     iterations = [int(h["iter"]) for h in history]
-    return dict(wall_s=perf_counter()-start, status=int(fopt["status"]), bm=finite(fopt["bm"]), lb=finite(lb),
+    result = dict(wall_s=perf_counter()-start, status=int(fopt["status"]), bm=finite(fopt["bm"]), lb=finite(lb),
                 epsilon_feas=finite(fopt["epsilon_feas"]), epsilon_gap=finite(fopt["epsilon_gap"]),
                 fallback_ran=fopt["fallback_ran"], fallback_preset=fopt["fallback_preset"],
                 selected_attempt=fopt["selected_attempt"],
                 attempts=[dict(a, lb=finite(a["lb"]), epsilon_feas=finite(a["epsilon_feas"]))
                           for a in fopt["attempts"]],
                 ranks=[int(h["r"]) for h in history], iters=iterations, total_iters=sum(iterations))
+
+    if params.get("Solver") == "trbarrier":
+        result["rank_stats"] = [{k: v for k, v in rank.items() if k != "bm"} for rank in history]
+    return result
 
 
 def successful(row):
@@ -191,6 +195,7 @@ def run_image(item, *, W, b, radius, norm, args, model="network"):
                 p = dict(bounds, Preset=args.preset, Display=False, Seed=seeds[j], IpoptOptions=args.ipopt_options,
                          FallbackPreset=args.fallback_preset, WarmStartDuals=args.warm_start_duals,
                          InitU0=activations(W, b, points[j]))
+                p.update(Solver=getattr(args, "solver", "ipopt"), TrOptions=getattr(args, "tr_options", {}))
                 if args.diag_prefix:
                     p["DiagPrefix"] = f"{args.diag_prefix}_{model}_{norm}_{radius}_{method}_img{i}_offset{offset}"
                 tasks.append((solver, W, b, image, label, offset, radius, p))
@@ -279,6 +284,8 @@ def main():
     p.add_argument("--class-workers", type=int, default=9, help="BM processes per image (1 for serial)")
     p.add_argument("--certify", type=int, nargs="+", default=list(range(1, 10)), help="BM target offsets")
     p.add_argument("--first-image", type=int, default=0, help="zero-based correctly classified image index")
+    p.add_argument("--solver", choices=("ipopt", "trbarrier"), default="ipopt")
+    p.add_argument("--tr-options", type=json.loads, default={}, help="JSON options for experimental trust-region solver")
     p.add_argument("--preset", choices=BM_PRESETS, default=DEFAULT_PRESET)
     p.add_argument("--fallback-preset", choices=(*BM_PRESETS, "none"), default=DEFAULT_FALLBACK,
                    help="retry from the initial factors if the certificate stalls at the rank cap")

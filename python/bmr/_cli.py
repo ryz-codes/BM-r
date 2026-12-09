@@ -11,10 +11,12 @@ def run(solver, norm, full):
     parser.add_argument("--id", type=int, default=0)
     parser.add_argument("--certify", type=int, default=1)
     parser.add_argument("--workers", type=int, default=10)
+    parser.add_argument("--solver", choices=("ipopt", "trbarrier"), default="ipopt")
     args = parser.parse_args()
     W, b = load_model(args.model)
     X, y = load_dataset(W, b)
     w, bias, cost, image, p = get_arguments(W, b, X, y, args.id, args.certify)
+    p["Solver"] = args.solver
     if full:
         bounds = get_bound_l2 if norm == "l2" else get_bound_linf
         p["UB"], p["LB"] = bounds(w, bias, image, args.radius, workers=args.workers)

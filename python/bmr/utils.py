@@ -27,7 +27,7 @@ def check_inputs(weight, bias, cost, image, radius, params=None):
     p = dict(Offset=0., UB=np.full(nx, np.inf), LB=np.full(nx, -np.inf),
              Debug=False, Display=True, MaxIterations=None, Seed=None,
              InitU0=None, InitV0=None, StartSearchRank=ell+1, MaxSearchRank=ell+6,
-             Preset=DEFAULT_PRESET, IpoptOptions={}, LiftIpoptOptions={},
+             Solver="ipopt", TrOptions={}, Preset=DEFAULT_PRESET, IpoptOptions={}, LiftIpoptOptions={},
              WarmStartDuals=None, FallbackPreset=DEFAULT_FALLBACK)
     names = {name.lower(): name for name in p}
     for key, value in (params or {}).items():
@@ -38,7 +38,9 @@ def check_inputs(weight, bias, cost, image, radius, params=None):
     if p["FallbackPreset"] is not None and (
             not isinstance(p["FallbackPreset"], str) or p["FallbackPreset"] not in BM_PRESETS):
         raise ValueError(f"Unknown fallback preset {p['FallbackPreset']!r}")
-    for key in ("IpoptOptions", "LiftIpoptOptions"):
+    if p["Solver"] not in ("ipopt", "trbarrier"):
+        raise ValueError("Solver must be ipopt or trbarrier")
+    for key in ("IpoptOptions", "LiftIpoptOptions", "TrOptions"):
         if not isinstance(p[key], dict):
             raise ValueError(f"{key} must be a dictionary")
     p["IpoptOptions"], p["WarmStartDuals"] = solver_options(p["Preset"], p["IpoptOptions"], p["WarmStartDuals"])

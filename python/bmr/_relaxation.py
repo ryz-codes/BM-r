@@ -119,14 +119,18 @@ class Relaxation:
               f"equality residual {np.max(np.abs(residual[eq]), initial=0):.3g}, "
               f"complementarity {np.max(np.abs(residual[upper]*y), initial=0):.3g}")
 
-    def solve(self, x, options, debug=False, warm=None):
+    def solve(self, x, options, debug=False, warm=None, *, solver="ipopt"):
         if debug:
             print(debug_grad(self))
         inf = np.full(self.nvar, np.inf)
-        return solve_ipopt(x, -inf, inf, self.cl, self.cu, self.objective,
-                           self.gradient, self.constraints, self.jacobian,
-                           self.jac_struct, self.hessian, self.hess_struct,
-                           options, warm, constant_linear=self.ng == len(self.post) == 0)
+        backend = solve_ipopt
+        if solver == "trbarrier":
+            from .trbarrier import solve_trbarrier
+            backend = solve_trbarrier
+        return backend(x, -inf, inf, self.cl, self.cu, self.objective,
+                       self.gradient, self.constraints, self.jacobian,
+                       self.jac_struct, self.hessian, self.hess_struct,
+                       options, warm, constant_linear=self.ng == len(self.post) == 0)
 
 
 def build_model(weight, bias, cost, image, radius, p, norm, full, lp, rank):

@@ -51,3 +51,14 @@ python tests/test_parity.py case.mat --output python_results.mat --compare octav
 ```
 
 The fixture shares the model, neuron bounds and factors. The comparison covers all six solvers. It checks termination, objectives, corrections, lower bounds, LP primals and BM Gram matrices. The Gram matrices allow sign changes and rotations of the factors. The absolute and relative comparison tolerances both default to $10^{-5}$.
+
+## Experimental Python trust-region barrier solver
+
+Select `Solver="trbarrier"` on any of the four BM staircases. It accepts the same sparse derivatives, rank lifts and certificate as the IPOPT backend. It tries an unshifted Newton step, checks inertia, and uses a normal and tangential trust-region step on indefinite or rejected systems. BM-Full still computes its neuron bounds with IPOPT. On the four ADV reference cases the experimental solver exhausted its CPU budget at rank 3. Use the default IPOPT backend to reproduce the paper. The experimental solver supports `TrOptions`, including `tol`, `max_iter` (per rank), `max_cpu_time` (soft CPU limit in seconds across ranks), `mu_init`, and `barrier_rule` (`monotone` or `predictor`). The alternate IPOPT preset retry applies only to IPOPT runs.
+
+```sh
+python python/bench_paper.py --mode bm --models ADV --norm l2 --radii 1 --first-image 0 --max-images 1 --certify 1 --class-workers 1 --solver trbarrier --tr-options '{"max_cpu_time":180}' --out tr.json
+python python/tests/test_trbarrier.py --ipopt
+```
+
+Class records include `rank_stats` with the objective, corrected lower bound, KKT status, wall time, profile and per-iteration trial history. Status 0 indicates first-order convergence. Negative statuses record an iteration limit ($-1$), exhausted trust radius ($-2$), or CPU limit ($-4$). Inspect the status and certificate corrections when comparing runs.

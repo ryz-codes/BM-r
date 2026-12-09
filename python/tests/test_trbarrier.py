@@ -1,0 +1,160 @@
+"""Small exact-Hessian NLPs and optional comparisons against IPOPT."""
+import argparse
+import json
+from pathlib import Path
+import sys
+import numpy as np
+from scipy import sparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bmr.trbarrier import solve_trbarrier, _reduced_step, _factor
+from bmr.ipopt_common import solve_ipopt
+
+
+def problem(name):
+    if name == "hs071":
+        x0 = np.array([1.,5.,5.,1.])
+        lo, hi = np.ones(4), 5*np.ones(4)
+        cl, cu = np.array([25.,40.]), np.array([np.inf,40.])
+        def f(x):
+            a,b,c,d = x
+            return a*d*(a+b+c)+c
+        def g(x):
+            a,b,c,d = x
+            return np.array([d*(2*a+b+c),a*d,a*d+1,a*(a+b+c)])
+        def con(x):
+            return np.array([np.prod(x),x@x])
+        def jac(x):
+            return np.vstack(([np.prod(np.delete(x,i)) for i in range(4)], 2*x))
+        def hess(x,lam,sigma):
+            a,b,c,d = x
+            H = sigma*np.array([[2*d,d,d,2*a+b+c],[d,0,0,a],[d,0,0,a],[2*a+b+c,a,a,0]])
+            for i in range(4):
+                for j in range(i):
+                    H[i,j] += lam[0]*np.prod(np.delete(x,[i,j]))
+            return H+2*lam[1]*np.eye(4)
+    elif name == "indefinite":
+        x0, lo, hi = np.array([.1,.1]), np.full(2,-np.inf), np.full(2,np.inf)
+        cl, cu = np.array([-np.inf]), np.array([1.])
+        f = lambda x: -x[0]**2+.5*x[1]**2
+        g = lambda x: np.array([-2*x[0],x[1]])
+        con = lambda x: np.array([x@x])
+        jac = lambda x: 2*x[None,:]
+        hess = lambda x,lam,sigma: sigma*np.diag([-2.,1.])+2*lam[0]*np.eye(2)
+    elif name == "infeasible":
+        x0, lo, hi = np.array([-2.,3.]), np.array([0.,-np.inf]), np.full(2,np.inf)
+        cl, cu = np.array([1.]), np.array([1.])
+        f = lambda x: (x[0]+1)**2+x[1]**2
+        g = lambda x: 2*(x+[1.,0.])
+        con = lambda x: np.array([x.sum()])
+        jac = lambda x: np.ones((1,2))
+        hess = lambda x,lam,sigma: 2*sigma*np.eye(2)
+    else:
+        raise ValueError(name)
+    ji = np.indices((len(cl),len(x0))).reshape(2,-1)
+    ji = tuple(ji)
+    he = np.tril_indices(len(x0))
+    return (x0,lo,hi,cl,cu,f,g,con,lambda x:jac(x)[ji],ji,
+            lambda x,lam,sigma:hess(x,lam,sigma)[he],he)
+
+
+def test_hard_case():
+    d = _reduced_step(np.diag([-2.,1.]),np.array([0.,1.]),1.)
+    np.testing.assert_allclose(np.linalg.norm(d),1.)
+    np.testing.assert_allclose(d[1],-1/3)
+
+
+def check(name, compare=False):
+    args = problem(name)
+    x,f,info,_ = solve_trbarrier(*args)
+    goal = {"hs071":17.01401729,"indefinite":-1.,"infeasible":2.}[name]
+    if compare:
+        _,fi,ii,_ = solve_ipopt(*args, ipopt_options={"print_level":0,"tol":1e-9})
+        assert ii["status"] in (0,1)
+        np.testing.assert_allclose(f,fi,atol=3e-5)
+    _, lo, hi, cl, cu, _, grad, con, jac, ij, _, _ = args
+    J = np.zeros((len(cl), len(x)))
+    J[ij] = jac(x)
+    lag = grad(x) + J.T @ info["mult_g"] - info["mult_x_L"] + info["mult_x_U"]
+    np.testing.assert_allclose(lag, 0., atol=1e-6)
+    assert np.all((x >= lo-1e-6) & (x <= hi+1e-6))
+    assert np.all((con(x) >= cl-1e-6) & (con(x) <= cu+1e-6))
+    print(f"{name}: f={f:.10f}, status={info['status']}, iterations={info['iterations']}, "
+          f"stationarity={np.linalg.norm(lag, np.inf):.3g}", flush=True)
+    assert info["status"] == 0
+    np.testing.assert_allclose(f,goal,atol=3e-5)
+    assert np.all(info['mult_x_L']>=0) and np.all(info['mult_x_U']>=0)
+    if name=="indefinite":
+        assert info['mult_g'][0]>=0 and any(r['step']=='trust' for r in info['trace'])
+
+
+def test_small_problems():
+    for name in ("hs071","indefinite","infeasible"):
+        check(name)
+
+
+def test_sparse_inertia_and_cached_solve():
+    # Disjoint positive and negative Gershgorin intervals fix the inertia.
+    diag = np.tile([4., -4.], 64)
+    edge = np.full(len(diag)-1, .5)
+    matrix = sparse.diags([edge, diag, edge], [-1, 0, 1], format="csc")
+    rhs = np.linspace(-1., 1., len(diag))
+    order = {}
+    for scale in (1., 2.):
+        solve, negative, _ = _factor(scale*matrix, 0, order)
+        assert negative == 64 and "p" in order
+        np.testing.assert_allclose(scale*matrix @ solve(rhs), rhs, atol=1e-12)
+
+
+def test_fixed_and_two_sided():
+    # For the same finite constraint, activating opposite sides reverses
+    # mult_g. A fixed variable contributes unrestricted signed stationarity.
+    for sign in (-1., 1.):
+        grad = np.array([sign, 2.])
+        x, _, info, _ = solve_trbarrier(
+            [0., 3.], [-np.inf, 2.], [np.inf, 2.], [-1.], [1.],
+            lambda x: grad @ x, lambda x: grad, lambda x: x[:1],
+            lambda x: [1.], ([0], [0]), constant_linear=True)
+        assert info["status"] == 0
+        np.testing.assert_allclose(x, [-sign, 2.], atol=2e-6)
+        np.testing.assert_allclose(info["mult_g"], [-sign], atol=1e-6)
+        np.testing.assert_allclose(info["mult_x_L"]-info["mult_x_U"], [0., 2.], atol=1e-6)
+
+
+def check_reference(baseline, experimental):
+    """Verify independent benchmark files for the ADV radius-one reference."""
+    def reference_class(path, solver):
+        data = json.loads(Path(path).read_text())
+        assert data["config"].get("solver", "ipopt") == solver
+        setting, = data["settings"]
+        assert (setting["model"], setting["norm"], setting["radius"]) == ("ADV-MNIST", "l2", 1.)
+        image, = setting["images"]
+        assert image["image_id"] == 0
+        return next(c for c in image["classes"] if c["certify"] == 1)
+
+    ip = reference_class(baseline, "ipopt")
+    tr = reference_class(experimental, "trbarrier")
+    assert ip["status"] == 0 and ip["iters"] == [169, 69]
+    np.testing.assert_allclose([ip["bm"], ip["lb"]], [6.131627, 6.1310248], rtol=0., atol=1e-6)
+    assert np.isfinite(tr["lb"])
+    # A lower estimate below either independently certified lower bound is
+    # conservative. Tightness and successful termination are separate checks.
+    knitro_lb = 6.13154205
+    assert tr["lb"] <= max(ip["lb"], knitro_lb) + 1e-7
+    relative = abs(tr["lb"]-knitro_lb)/abs(knitro_lb)
+    print(f"ADV lower bound {tr['lb']:.10g}, IPOPT {ip['lb']:.10g}, "
+          f"reference relative difference {relative:.5g}, solver status {tr['status']}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ipopt", action="store_true", help="compare the three NLPs with IPOPT")
+    parser.add_argument("--reference", nargs=2, metavar=("IPOPT_JSON", "TR_JSON"))
+    options = parser.parse_args()
+    test_hard_case()
+    test_fixed_and_two_sided()
+    test_sparse_inertia_and_cached_solve()
+    for case in ("hs071", "indefinite", "infeasible"):
+        check(case, options.ipopt)
+    if options.reference:
+        check_reference(*options.reference)

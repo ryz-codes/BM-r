@@ -1,4 +1,6 @@
 """Rank staircase and SDP certificate shared by the four BM formulations."""
+from time import process_time
+
 import numpy as np
 
 from ._relaxation import build_model
@@ -22,7 +24,7 @@ def staircase(weight, bias, cost, image, radius, params, norm, full):
     primary = _attempt(args, p, norm, full, x0.copy(), pgd, nx)
     first = _summary(primary)
     selected = primary
-    name = p["FallbackPreset"]
+    name = p["FallbackPreset"] if p["Solver"] == "ipopt" else None
     attempts = [first]
     winner = "primary"
     if (name is not None and first["ranks"][-1] == p["MaxSearchRank"]
@@ -57,9 +59,16 @@ def _attempt(args, p, norm, full, x, pgd, nx):
     options = default_ipopt_options(limit, p["Display"], p["IpoptOptions"])
     lift_options = options | p["LiftIpoptOptions"]
     warm, history = None, []
+    cpu_start = process_time()
     for rank in range(rank0, p["MaxSearchRank"]+1):
         model = build_model(*args, p, norm, full, False, rank)
-        x, obj, info, trace = model.solve(x, options if rank == rank0 else lift_options, p["Debug"], warm)
+        if p["Solver"] == "trbarrier":
+            tr_options = dict(max_iter=limit) | p["TrOptions"]
+            if "max_cpu_time" in tr_options:
+                tr_options["max_cpu_time"] -= process_time()-cpu_start
+            x, obj, info, trace = model.solve(x, tr_options, p["Debug"], warm, solver="trbarrier")
+        else:
+            x, obj, info, trace = model.solve(x, options if rank == rank0 else lift_options, p["Debug"], warm)
         u = x[:nx]
         lam = info["mult_g"]
         s0, mv, dense = model.slack(x, lam)
@@ -77,10 +86,15 @@ def _attempt(args, p, norm, full, x, pgd, nx):
         fopt = dict(pgd=pgd, bm=obj, epsilon_gap=gap, epsilon_feas=feas,
                     status=info["status"], iters=iters)
         history.append(dict(iter=iters, bm=trace, r=rank))
+        if p["Solver"] == "trbarrier":
+            history[-1].update(trace=info["trace"], profile=info["profile"], lb=float(lower),
+                               obj=float(obj), epsilon_feas=float(feas), epsilon_gap=float(gap),
+                               status=info["status"], wall_s=info["wall_s"])
         if p["Display"]:
             model.report_kkt(x, lam)
             print(f"rank {rank}, objective {obj:.10g}, bound {lower:.10g}, gap {gap:.3g}")
-        if feas <= FEAS_TOL or rank == p["MaxSearchRank"]:
+        if (feas <= FEAS_TOL or rank == p["MaxSearchRank"]
+                or (p["Solver"] == "trbarrier" and info["status"] == -4)):
             break
         x = np.r_[x, 0.01*(eigvec[0]*u+eigvec[1:])]
         if p["WarmStartDuals"]:
