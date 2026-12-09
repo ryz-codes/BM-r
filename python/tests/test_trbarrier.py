@@ -7,7 +7,7 @@ import numpy as np
 from scipy import sparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bmr.trbarrier import solve_trbarrier, _reduced_step, _factor
+from bmr.trbarrier import solve_trbarrier, _reduced_step, _factor, _accepted_radius
 from bmr.ipopt_common import solve_ipopt
 
 
@@ -106,6 +106,26 @@ def test_sparse_inertia_and_cached_solve():
         np.testing.assert_allclose(scale*matrix @ solve(rhs), rhs, atol=1e-12)
 
 
+def test_radius_and_dual_controls():
+    assert _accepted_radius(1., .1, 1., False) == 1.
+    assert _accepted_radius(1., .8, 1., False) == 1.
+    assert _accepted_radius(1., .95, .6, False) == 1.5
+    assert _accepted_radius(1., .6, .25, True) == .25
+    # Force trust steps, so the newton-only policy must retain the cold
+    # equality multipliers (including on export at the iteration limit).
+    _, _, info, _ = solve_trbarrier(
+        *problem("hs071"), ipopt_options=dict(dual_policy="newton_only", trust_only=True, max_iter=2))
+    assert any(row["step"] == "trust" for row in info["trace"])
+    assert all(row["eq_dual_inf"] == 0 for row in info["trace"])
+    assert info["mult_g"][1] == 0
+    _, _, info, _ = solve_trbarrier(
+        *problem("hs071"), ipopt_options=dict(dual_policy="zero_start", trust_only=True, max_iter=2))
+    assert info["trace"][0]["eq_dual_inf"] == 0
+    assert info["trace"][1]["eq_dual_inf"] > 0
+    _, _, info, _ = solve_trbarrier(*problem("infeasible"), ipopt_options=dict(dual_policy="newton_only"))
+    assert info["status"] == 0 and info["trace"][-1]["eq_dual_inf"] > 0
+
+
 def test_fixed_and_two_sided():
     # For the same finite constraint, activating opposite sides reverses
     # mult_g. A fixed variable contributes unrestricted signed stationarity.
@@ -153,6 +173,7 @@ if __name__ == "__main__":
     options = parser.parse_args()
     test_hard_case()
     test_fixed_and_two_sided()
+    test_radius_and_dual_controls()
     test_sparse_inertia_and_cached_solve()
     for case in ("hs071", "indefinite", "infeasible"):
         check(case, options.ipopt)

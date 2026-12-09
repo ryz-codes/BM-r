@@ -358,6 +358,15 @@ def _trial_point(x, s, alpha, w, obj_fn, con_fn, sides, mu, nu,
     return xt, st, ft, ht, at, mt, soc
 
 
+def _accepted_radius(radius, ratio, length, backtracked):
+    """Chiu's accepted-step radius rule, using the scaled primal displacement."""
+    if backtracked:
+        radius = length
+    if ratio >= .9:
+        radius = max(radius, 2.5*length)
+    return min(1e5, radius)
+
+
 def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                     jac_struct, hess_fn=None, hess_struct=None, ipopt_options=None,
                     warm_start=None, constant_linear=False):
@@ -385,6 +394,14 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
         raise ValueError("Invalid iteration or dimension limit")
     if opts.get("barrier_rule", "monotone") not in ("monotone", "predictor"):
         raise ValueError("Unknown barrier update rule")
+    dual_policy = opts.get("dual_policy", "least_squares")
+    if dual_policy not in ("least_squares", "zero_start", "newton_only"):
+        raise ValueError("Unknown dual update policy")
+    newton_only = dual_policy == "newton_only"
+    estimate_duals = opts.get("estimate_duals", True)
+    radius_rule = opts.get("radius_rule", "chiu")
+    if radius_rule not in ("chiu", "legacy"):
+        raise ValueError("Unknown radius update rule")
     nu = 1.
     h, a = sides.values(x, con_fn)
     m, k = len(h), len(a)
@@ -421,15 +438,21 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
         profile["callbacks"] += perf_counter()-tick
         tick = perf_counter()
         if fit_duals:
-            z = mu/s
-            if opts.get("estimate_duals", True):
+            if not newton_only:
+                z = mu/s
+            fit_inequality = estimate_duals and (not newton_only or iteration == 0)
+            # The barrier forcing test uses a projected residual even when
+            # the diagnostic policy keeps the iterated multipliers fixed.
+            if fit_inequality or (newton_only and opts.get("inexact_barrier", True)):
                 projection = _Projection(A)
                 barrier_grad = np.r_[g, np.full(k, -mu)]
                 fitted = projection.multipliers(barrier_grad)
                 projected_residual = _inf(barrier_grad+A.T@fitted)
                 # Safeguard the primal-dual model about the central multipliers.
-                z = np.clip(fitted[m:], z/100., 100.*z)
-            y = _equal_duals(E, g+B.T@z, projection)
+                if fit_inequality:
+                    z = np.clip(fitted[m:], z/100., 100.*z)
+            if not newton_only and not (dual_policy == "zero_start" and iteration == 0):
+                y = _equal_duals(E, g+B.T@z, projection)
             fit_duals = False
         profile["dual_fit"] += perf_counter()-tick
         tick = perf_counter()
@@ -442,6 +465,8 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
         history.append(f)
         row = dict(iter=iteration, obj=f, primal=feas, dual=station, central_dual=central_station, mu=mu,
                    radius=radius, penalty=nu, step="stop", trials=0, cg=0, rejected_trials=0)
+        row["eq_dual_inf"] = _inf(y)
+        row["eq_dual_norm"] = float(np.linalg.norm(y))
         trace.append(row)
         if np.isfinite(projected_residual):
             row["projected_dual"] = projected_residual
@@ -528,7 +553,7 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
             slope, quad = b @ w, .5*(w @ (Q@w))
             aw = A@w
             normw = np.linalg.norm(w)
-            for _ in range(12):
+            for backtracks in range(12):
                 row['trials'] += 1
                 cost = alpha*(slope+alpha*quad)
                 gain = length_r-np.linalg.norm(r+alpha*aw)
@@ -558,6 +583,9 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                 row.update(step=method, alpha=float(alpha), ratio=float(ratio), predicted=float(pred),
                            predicted_feas_gain=float(gain), step_norm=float(normw))
                 row["soc"] = soc
+                accepted_norm = np.linalg.norm(np.r_[xt-x, (st-s)/s])
+                row.update(accepted_norm=float(accepted_norm), trial_radius=float(radius),
+                           backtracks=backtracks)
                 x, s, f, h, a = xt, st, ft, ht, at
                 if method == 'direct':
                     y += alpha*dy
@@ -577,7 +605,9 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                         candidate, candidate_sum = mt, 0.
                     if stale == 10:
                         ref, pred_sum = candidate, candidate_sum
-                if ratio >= .9 and alpha*normw >= .8*radius:
+                if method == "trust" and radius_rule == "chiu":
+                    radius = _accepted_radius(radius, ratio, accepted_norm, backtracks > 0)
+                elif ratio >= .9 and alpha*normw >= .8*radius:
                     radius = min(1e5, 2.5*radius)
                 elif ratio < .2 and method == "trust":
                     radius *= .5
@@ -589,7 +619,7 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
             if radius <= 1e-12:
                 status = -2
                 break
-    if status != 0:
+    if status != 0 and not newton_only:
         # The certificate consumes central inequality multipliers. Refit the
         # free multipliers for that same vector on an interrupted solve.
         y = _equal_duals(E, g+B.T@(mu/s), projection)

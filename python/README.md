@@ -62,3 +62,7 @@ python python/tests/test_trbarrier.py --ipopt
 ```
 
 Class records include `rank_stats` with the objective, corrected lower bound, KKT status, wall time, profile and per-iteration trial history. Status 0 indicates first-order convergence. Negative statuses record an iteration limit ($-1$), exhausted trust radius ($-2$), or CPU limit ($-4$). Inspect the status and certificate corrections when comparing runs.
+
+The default trust-step rule, `radius_rule="chiu"`, measures the accepted displacement in the slack-scaled norm. Backtracking resets the radius to that length. A ratio of at least 0.9 permits growth. Use `radius_rule="legacy"` to replay the earlier rule. Iteration records include the trial radius, accepted length, merit ratio, backtrack count and equality multiplier norms.
+
+The default `dual_policy="least_squares"` fits the multipliers at a cold start and after each trust step. Use `"zero_start"` to initialize only the equality multipliers at zero and resume fitting after a trust step. Use `"newton_only"` to start cold equality multipliers at zero and update the iterated multipliers only on accepted primal-dual Newton steps. Both controls keep the usual cold inequality estimate. Set `estimate_duals=False` to start inequality multipliers at $\mu/s$. The certificate uses $\mu/s$ in all three cases.
