@@ -171,6 +171,25 @@ class _Projection:
         return v-self.lift(self.A @ v)
 
 
+def _modified_factor(K, n, required, first_shift, dense_limit, ordering):
+    """Shift only the original primal block until the saddle inertia is correct.
+
+    In particular, a shift cannot regularize linearly dependent equality rows.
+    Bound the refactorization work so an inconclusive test returns to the TR.
+    """
+    shift = first_shift
+    attempts = []
+    for _ in range(10):
+        shifted = K + sparse.diags(np.r_[np.full(n, shift), np.zeros(K.shape[0]-n)], format="csc")
+        solve, neg, kind = _factor(shifted, dense_limit, ordering)
+        attempts.append((float(shift), neg, kind))
+        if solve is not None and neg == required:
+            return shifted, solve, attempts
+        del solve
+        shift *= 8.
+    return K, None, attempts
+
+
 def _normal_cg(A, residual, radius, limit):
     """Truncated CGLS for the normal step, including ill-conditioned rows."""
     step = np.zeros(A.shape[1])
@@ -419,6 +438,7 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
     profile = dict(callbacks=0., dual_fit=0., factor=0., trust=0., trials=0.)
     row_previous = {}
     ordering = {}
+    last_shift = 0.
     probe_width = opts.get("curvature_probe", 4)
     probe_seed = np.random.default_rng(0).standard_normal(n+k)
     ref = None
@@ -507,6 +527,19 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                          [B,None,-sparse.diags(s/z)]], format="csc")
         solve, neg, kind = _factor(K, dense_limit, ordering)
         row.update(inertia=neg, required=m+k, factor=kind, complementarity=comp)
+        if opts.get("modified_direct", False) and not opts.get("trust_only", False):
+            row["shift"] = 0.
+            if solve is None or neg != m+k:
+                del solve
+                initial = last_shift/3 if last_shift else 1e-4*max(1., _inf(H.data))
+                K, solve, attempts = _modified_factor(
+                    K, n, m+k, max(1e-12, initial), dense_limit, ordering)
+                row["refactors"] = attempts
+                if solve is not None:
+                    last_shift, neg, _ = attempts[-1]
+                    row["shift"] = last_shift
+            else:
+                last_shift = 0.
         direct = None
         row["direct_test"] = "unreliable_factor" if solve is None else "wrong_inertia"
         if solve is not None and neg == m+k:

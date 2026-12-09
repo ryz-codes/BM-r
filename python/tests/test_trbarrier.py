@@ -7,7 +7,7 @@ import numpy as np
 from scipy import sparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bmr.trbarrier import solve_trbarrier, _reduced_step, _factor, _accepted_radius
+from bmr.trbarrier import solve_trbarrier, _reduced_step, _factor, _accepted_radius, _modified_factor
 from bmr.ipopt_common import solve_ipopt
 
 
@@ -106,6 +106,26 @@ def test_sparse_inertia_and_cached_solve():
         np.testing.assert_allclose(scale*matrix @ solve(rhs), rhs, atol=1e-12)
 
 
+def test_modified_direct():
+    args = problem("indefinite")
+    x, f, info, _ = solve_trbarrier(*args, ipopt_options={"modified_direct": True})
+    assert info["status"] == 0
+    np.testing.assert_allclose(f, -1., atol=1e-6)
+    row = info["trace"][0]
+    assert row["step"] == "direct" and row["shift"] > 0
+    assert row["inertia"] != row["required"]
+    assert row["refactors"][-1][1] == row["required"]
+    # Verify the multiplier against the original objective and constraint.
+    np.testing.assert_allclose(args[6](x) + 2*x*info["mult_g"][0], 0., atol=1e-6)
+    assert info["mult_g"][0] >= 0
+    assert info["trace"][-2]["shift"] == 0
+    # A zero equality row stays singular for every primal perturbation.
+    K = sparse.diags([-1., 0.], format="csc")
+    _, solve, attempts = _modified_factor(K, 1, 1, .1, 8, {})
+    assert solve is None and len(attempts) == 10
+    assert all(kind == "singular" for _, _, kind in attempts)
+
+
 def test_radius_and_dual_controls():
     assert _accepted_radius(1., .1, 1., False) == 1.
     assert _accepted_radius(1., .8, 1., False) == 1.
@@ -175,6 +195,7 @@ if __name__ == "__main__":
     test_fixed_and_two_sided()
     test_radius_and_dual_controls()
     test_sparse_inertia_and_cached_solve()
+    test_modified_direct()
     for case in ("hs071", "indefinite", "infeasible"):
         check(case, options.ipopt)
     if options.reference:
