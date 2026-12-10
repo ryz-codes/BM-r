@@ -66,9 +66,9 @@ def test_hard_case():
     np.testing.assert_allclose(d[1],-1/3)
 
 
-def check(name, compare=False):
+def check(name, compare=False, wmno=False):
     args = problem(name)
-    x,f,info,_ = solve_trbarrier(*args)
+    x,f,info,_ = solve_trbarrier(*args, ipopt_options={"wmno":wmno})
     goal = {"hs071":17.01401729,"indefinite":-1.,"infeasible":2.}[name]
     if compare:
         _,fi,ii,_ = solve_ipopt(*args, ipopt_options={"print_level":0,"tol":1e-9})
@@ -86,7 +86,12 @@ def check(name, compare=False):
     assert info["status"] == 0
     np.testing.assert_allclose(f,goal,atol=3e-5)
     assert np.all(info['mult_x_L']>=0) and np.all(info['mult_x_U']>=0)
-    if name=="indefinite":
+    if wmno:
+        assert all(not attempt[0] for r in info["trace"] for attempt in r.get("refactors", []))
+        if name == "indefinite":
+            first = info["trace"][0]
+            assert first["direct_test"] == "wrong_inertia" and "cg_eq_dual_norm" in first
+    elif name=="indefinite":
         assert info['mult_g'][0]>=0 and any(r.get("shift", 0) > 0 and r["step"] == "direct" for r in info["trace"])
 
 
@@ -280,6 +285,42 @@ def test_section_three():
             assert r["scaled_barrier_kkt"] <= r["mu"]
 
 
+def test_wmno():
+    from bmr import _wmno
+    for name in ("hs071", "indefinite", "infeasible"):
+        check(name, wmno=True)
+    # A negative LS side enters the x Hessian with its sign. Only its slack
+    # curvature is replaced by mu. Compare the free dual with an independent fit.
+    E = np.array([[1., 3.]])
+    B = np.array([[1., 0.], [0., 1.]])
+    slack = np.array([.5, 2.])
+    A = np.block([[E, np.zeros((1,2))], [B, np.diag(slack)]])
+    grad, mu = np.array([1., 2.]), .1
+    fitted = np.linalg.lstsq(A.T, np.r_[-grad, mu, mu], rcond=None)[0]
+    y, raw, curvature, positive = _wmno.fit_trust_duals(
+        _Projection(sparse.csr_matrix(A), augmented=True), grad, slack, mu)
+    np.testing.assert_allclose(np.r_[y,raw], fitted, atol=1e-12)
+    assert min(raw) < 0 < max(raw)
+    np.testing.assert_allclose(curvature, np.where(raw>=0, slack*raw, mu))
+    np.testing.assert_allclose(positive, np.where(raw>0,raw,mu/slack))
+    assert _wmno.direct_penalty(2., 10., 0.) == 2.
+    assert _wmno.direct_penalty(2., 9., 1.) == 11.
+    # Independently assemble (3.10) in scaled, uncondensed coordinates.
+    H, z = np.diag([1., 2.]), np.array([1.5, .8])
+    Q = np.diag(np.r_[H.diagonal(), slack*z])
+    K = np.block([[H,E.T,B.T],[E,np.zeros((1,3))],
+                  [B,np.zeros((2,1)),-np.diag(slack/z)]])
+    w, dy, dz = np.array([.1,.3,-.2,.35]), np.array([.2]), np.array([-.1,.4])
+    ap, ad = .73, .81
+    trial_r, b = np.array([.3,-.9,.1]), np.r_[grad,-mu,-mu]
+    combined = _wmno.second_order_step(lambda rhs:np.linalg.solve(K,rhs),
+        A,Q,b,y,z,slack,w,dy,dz,ap,ad,trial_r)
+    rhs = np.r_[-b-ap*Q@w-A.T@np.r_[y+ad*dy,z+ad*dz], -trial_r]
+    full = np.block([[Q,A.T],[A,np.zeros((3,3))]])
+    expected = np.r_[ap*w,ad*dy,ad*dz]+np.linalg.solve(full,rhs)
+    np.testing.assert_allclose(np.concatenate(combined),expected,atol=1e-12)
+
+
 def test_fixed_and_two_sided():
     # For the same finite constraint, activating opposite sides reverses
     # mult_g. A fixed variable contributes unrestricted signed stationarity.
@@ -327,6 +368,7 @@ if __name__ == "__main__":
     options = parser.parse_args()
     test_hard_case()
     test_section_three()
+    test_wmno()
     test_fixed_and_two_sided()
     test_barrier_safeguards()
     test_radius_and_dual_controls()
@@ -336,5 +378,7 @@ if __name__ == "__main__":
     test_direct_duals_at_limit()
     for case in ("hs071", "indefinite", "infeasible"):
         check(case, options.ipopt)
+        if options.ipopt:
+            check(case, compare=True, wmno=True)
     if options.reference:
         check_reference(*options.reference)

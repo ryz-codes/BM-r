@@ -4,6 +4,8 @@ direct step and a Byrd–Omojokun trust-region fallback. All arithmetic is FP64.
 from time import perf_counter, process_time
 
 import numpy as np
+from . import _wmno
+
 from scipy import linalg, sparse
 from scipy.sparse.linalg import lsmr, splu
 
@@ -141,14 +143,19 @@ def _factor(K, dense_limit, ordering):
 
 
 class _Projection:
-    def __init__(self, A):
+    def __init__(self, A, augmented=False):
+        self.augmented = augmented
         self.scale = 1/np.maximum(1e-100, np.sqrt(np.asarray(A.power(2).sum(axis=1)).ravel()))
         self.A = A.multiply(self.scale[:, None]).tocsr()
         self.At = self.A.T.tocsr()
         self.factor = None
         if A.shape[0]:
             try:
-                self.factor = splu((self.A @ self.At).tocsc())
+                if augmented:
+                    basis = sparse.eye(A.shape[1], format="csc")
+                    self.factor = splu(sparse.bmat([[basis,self.At],[self.A,None]], format="csc"))
+                else:
+                    self.factor = splu((self.A @ self.At).tocsc())
             except RuntimeError:
                 pass
 
@@ -156,6 +163,9 @@ class _Projection:
         if not rhs.size:
             return np.zeros(self.A.shape[1])
         if self.factor is not None:
+            if self.augmented:
+                n = self.A.shape[1]
+                return self.factor.solve(np.r_[np.zeros(n), rhs])[:n]
             return self.At @ self.factor.solve(rhs)
         return lsmr(self.A, rhs, atol=1e-11, btol=1e-11)[0]
 
@@ -164,6 +174,9 @@ class _Projection:
             return np.empty(0)
         if self.factor is None:
             return self.scale*lsmr(self.At, -grad, atol=1e-11, btol=1e-11)[0]
+        if self.augmented:
+            m = self.A.shape[0]
+            return self.scale*self.factor.solve(np.r_[-grad, np.zeros(m)])[-m:]
         return self.scale*self.factor.solve(-(self.A @ grad))
 
     def project(self, v):
@@ -192,7 +205,7 @@ def _equilibrate(K):
     return T, D
 
 
-def _direct_system(K, n, required, H_scale, previous, dense_limit, ordering, rhs, modify):
+def _direct_system(K, n, required, H_scale, previous, dense_limit, ordering, rhs, modify, refinements=1):
     """Factor a saddle system and check its solve in original coordinates.
 
     Reuse the symmetric ordering across shifts and iterates. Start below the
@@ -213,7 +226,9 @@ def _direct_system(K, n, required, H_scale, previous, dense_limit, ordering, rhs
             step = solve(rhs)
             residual = rhs-T@step
             bound = 1e-7*max(1., _inf(rhs))
-            if _inf(residual) > bound:
+            for _ in range(refinements):
+                if _inf(residual) <= bound:
+                    break
                 step += solve(residual)
                 residual = rhs-T@step
             if _inf(residual) <= bound:
@@ -435,6 +450,11 @@ def _trial_point(x, s, alpha, w, obj_fn, con_fn, sides, mu, nu,
     ht, at = sides.values(xt,con_fn)
     soc = False
     rt = np.r_[ht, at+st]
+    if opts.get("wmno", False):
+        # (3.13) applies to every trial, before merit evaluation.
+        st = np.maximum(st, -at)
+        mt = ft-mu*np.log(st).sum()+nu*np.linalg.norm(np.r_[ht, at+st])
+        return xt, st, ft, ht, at, mt, False
     mt = ft-mu*np.log(st).sum()+nu*_violation(ht, at+st)
     # Curved constraints can spoil a good tangential model step
     # (the Maratos effect). Reuse the normal-step factor for SOC.
@@ -484,6 +504,7 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
     limit. Status -3 means no reliable inertia-corrected direction. Each trace entry describes the step starting at its iterate.
     """
     opts = ipopt_options or {}
+    wmno = opts.get("wmno", False)
     if hess_fn is None and not constant_linear:
         raise ValueError("Supply an exact lower-triangular Hessian callback")
     x = np.array(x0, dtype=float, copy=True)
@@ -495,8 +516,8 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
     radius = opts.get("initial_radius", 1.)
     dense_limit = opts.get("dense_limit", 96)
     cg_max = opts.get("cg_max", 30)
-    eta = opts.get("eta", .05)
-    alpha_min = opts.get("alpha_min", 1e-6)
+    eta = opts.get("eta", 1e-8 if wmno else .05)
+    alpha_min = opts.get("alpha_min", 1e-5 if wmno else 1e-6)
     if not (0 < eta < 1 and 0 < alpha_min < 1):
         raise ValueError("eta and alpha_min must lie strictly between zero and one")
     nonmonotone = opts.get("nonmonotone", False)
@@ -518,6 +539,9 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
     nu = 1.
     h, a = sides.values(x, con_fn)
     m, k = len(h), len(a)
+    initial_feas = max(1., _inf(h), _inf(np.maximum(a, 0.)))
+    stage_start = 0
+    point_mu = mu
     s = np.maximum(-a, opts.get("slack_init", .01))
     y = np.zeros(m)
     if warm_start:
@@ -532,7 +556,7 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
     trace = []
     profile = dict(callbacks=0., dual_fit=0., factor=0., trust=0., trials=0.)
     row_previous = {}
-    modify = opts.get("modified_direct", True)
+    modify = not wmno and opts.get("modified_direct", True)
     ordering = {}
     last_shift = 0.
     probe_width = opts.get("curvature_probe", 0)
@@ -557,8 +581,11 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
         if fit_duals:
             if estimate_duals and (not newton_only or iteration == 0):
                 dual_source = "initial_fit" if iteration == 0 else "cg_fit"
-                projection = _Projection(A)
-                fit_y, z, ls_shift = _ls_duals(projection, g, mu, m, k)
+                projection = _Projection(A, augmented=wmno)
+                if wmno:
+                    fit_y, raw_z, slack_curvature, z = _wmno.fit_trust_duals(projection, g, s, point_mu)
+                else:
+                    fit_y, z, ls_shift = _ls_duals(projection, g, mu, m, k)
                 fitted_here = True
                 if not newton_only and not (dual_policy == "zero_start" and iteration == 0):
                     y = fit_y
@@ -570,7 +597,7 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
             fit_duals = False
         # At an accepted iterate use the new slacks and the actual updated
         # multipliers (including any CG fit) before testing KKT or exporting.
-        clips_low, clips_high = _safeguard_duals(s, z, mu)
+        clips_low, clips_high = (0, 0) if wmno else _safeguard_duals(s, z, mu)
         profile["dual_fit"] += perf_counter()-tick
         tick = perf_counter()
         r = np.r_[h, a+s]
@@ -601,7 +628,14 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
         returned_comp = _inf(a*z)
         if status == -2:
             break
-        if max(feas, station, comp, returned_comp, mu if k else 0.) <= tol:
+        converged = max(feas, station, comp, returned_comp, mu if k else 0.) <= tol
+        if wmno:
+            grad_scale = max(1., _inf(g))
+            converged = max(max(station, comp)/grad_scale,
+                            max(_inf(h), _inf(np.maximum(a, 0.)))/initial_feas) <= tol
+            row["stage_error_ratio"] = _wmno.stopping_errors(
+                feas, station, _inf(s*z-mu), grad_scale, initial_feas, mu, tol)
+        if converged:
             status = 0
             break
         if process_time()-cpu_start >= opts.get("max_cpu_time", np.inf):
@@ -610,14 +644,21 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
         if iteration == maxiter:
             break
         central = row["scaled_barrier_kkt"] <= mu
-        if k and mu > .1*tol and central and row_previous.get("step") != "reject":
+        floor = tol/100 if wmno else .1*tol
+        if wmno:
+            central = row["stage_error_ratio"] <= 1.
+        if k and mu > floor and central and row_previous.get("step") != "reject":
             new_mu = max(.1*tol, min(.2*mu, mu**1.5))
-            if opts.get("barrier_rule", "monotone") == "predictor" and 'affine_ratio' in row_previous:
+            if wmno:
+                new_mu = max(floor, mu/(100 if iteration-stage_start < 3 else 5))
+                stage_start = iteration
+            elif opts.get("barrier_rule", "monotone") == "predictor" and 'affine_ratio' in row_previous:
                 new_mu = max(.1*tol, min(.8*mu, mu*row_previous['affine_ratio']**3))
             mu = new_mu
             radius = max(radius, opts.get("initial_radius", 1.))
             row["next_mu"] = mu
-            row["stage_clips_low"], row["stage_clips_high"] = _safeguard_duals(s, z, mu)
+            if not wmno:
+                row["stage_clips_low"], row["stage_clips_high"] = _safeguard_duals(s, z, mu)
             dual = g+E.T@y+B.T@z
             ref = None
             fitted_here = False
@@ -636,7 +677,7 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                              [B,None,-sparse.diags(s/z)]], format="csc")
             rhs = -np.r_[dual, h, a+mu/z]
             step, solve, attempts, residual = _direct_system(
-                K, n, m+k, max(1., _inf(H.data)), last_shift, dense_limit, ordering, rhs, modify)
+                K, n, m+k, max(1., _inf(H.data)), last_shift, dense_limit, ordering, rhs, modify, 5 if wmno else 1)
             shift, neg, kind = attempts[-1]
             row.update(inertia=attempts[0][1], required=m+k, factor=kind,
                        refactors=attempts, factorizations=len(attempts), linear_residual=residual)
@@ -658,11 +699,10 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                 profile["factor"] += perf_counter()-tick
                 status = -3
                 break
-        del solve
         profile['factor'] += perf_counter()-tick
         row["dual_norm"] = float(np.linalg.norm(np.r_[y,z]))
         length_r = np.linalg.norm(r)
-        violation = _violation(h, a+s)
+        violation = length_r if wmno else _violation(h, a+s)
         F = f-mu*np.log(s).sum()
         accepted = False
         for method in ("direct","trust"):
@@ -673,8 +713,16 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
             else:
                 tick = perf_counter()
                 if projection is None:
-                    projection = _Projection(A)
-                if estimate_duals and not newton_only and not fitted_here:
+                    projection = _Projection(A, augmented=wmno)
+                if wmno:
+                    if not fitted_here:
+                        y, raw_z, slack_curvature, z = _wmno.fit_trust_duals(projection, g, s, point_mu)
+                        dual_source = "cg_fit"
+                    H = _hessian(sides, x, y, raw_z, hess_fn, hess_struct)
+                    Q = sparse.block_diag((H, sparse.diags(slack_curvature)), format="csr")
+                    row.update(cg_eq_dual_norm=float(np.linalg.norm(y)),
+                               cg_negative_sides=int(np.count_nonzero(raw_z < 0.)))
+                elif estimate_duals and not newton_only and not fitted_here:
                     dual_source = "cg_fit"
                     y, z, row["ls_shift"] = _ls_duals(projection, g, mu, m, k)
                     row["cg_clips_low"], row["cg_clips_high"] = _safeguard_duals(s, z, mu)
@@ -705,7 +753,15 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
             model_alpha = primal_max if method == "trust" else 1.
             gain = length_r-np.linalg.norm(r+model_alpha*aw)
             cost = model_alpha*(slope+model_alpha*sigma*quad)
-            if cost > .9*nu*gain:
+            if wmno and method == "direct":
+                nu = _wmno.direct_penalty(nu, cost, length_r)
+            elif wmno:
+                # BHN (3.49)–(3.51): the normal model is a squared residual.
+                av = primal_max*(A@normal)
+                normal_gain = np.sqrt(max(0., -av@(2*r+av)))
+                if normal_gain:
+                    nu = max(nu, cost/(.7*normal_gain))
+            elif cost > .9*nu*gain:
                 if gain <= 0.:
                     # Increasing nu cannot enforce (3.17) for this direction.
                     row["penalty_model_fail"] = method
@@ -721,16 +777,21 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                 pred_sum = candidate_sum = 0.
                 stale = 0
             derivative = slope+nu*(_norm_slope(h, aw[:m])+_norm_slope(a+s, aw[m:]))
+            if wmno and method == "direct":
+                derivative = slope-nu*length_r
             fraction = 1.
             backtracks = 0
             while True:
                 alpha = fraction*primal_max
                 az = fraction*dual_max
-                if method == "direct" and min(alpha, az) <= alpha_min:
+                if method == "direct" and (fraction if wmno else min(alpha, az)) <= alpha_min:
                     row["direct_test"] = "line_search_too_small"
                     break
                 row["trials"] += 1
                 gain = length_r-np.linalg.norm(r+alpha*aw)
+                if wmno and method == "trust":
+                    av = alpha*(A@normal)
+                    gain = np.sqrt(max(0., -av@(2*r+av)))
                 pred = nu*gain-alpha*(slope+alpha*sigma*quad)
                 xt, st, ft, ht, at, mt, soc = _trial_point(
                     x, s, alpha, w, obj_fn, con_fn, sides, mu, nu, r, alpha*aw,
@@ -741,13 +802,15 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                 row["stacked_ared"] = float(barrier_gain + nu*(length_r-np.linalg.norm(np.r_[ht, at+st])))
                 row["eq_gain"] = float(np.linalg.norm(h)-np.linalg.norm(ht))
                 row["slack_gain"] = float(np.linalg.norm(a+s)-np.linalg.norm(at+st))
+                if wmno:
+                    ared = row["stacked_ared"]
                 ratio = ared/pred if pred > 0. else -np.inf
                 if nonmonotone and pred > 0. and pred_sum+pred > 0.:
                     ratio = max(ratio, (ref-mt)/(pred_sum+pred))
                 if method == "direct":
                     row["armijo_slope"] = float(derivative)
                     sufficient = (derivative <= 0. and ared >= -eta*alpha*derivative
-                                  and pred >= .1*nu*gain)
+                                  and (wmno or pred >= .1*nu*gain))
                 else:
                     sufficient = ratio >= eta
                 row.update(ared=float(ared), predicted=float(pred), sigma=sigma,
@@ -756,9 +819,42 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                     accepted = True
                     break
                 row["rejected_trials"] += 1
+                if wmno and method == "direct":
+                    if backtracks == 0 and barrier_gain >= 0.:
+                        # Correct at the rejected primal trial with the same KKT factor.
+                        wc, yc, zc = _wmno.second_order_step(
+                            solve, A, Q, b, y, z, s, w, dy, dz_direct, alpha, az,
+                            np.r_[ht, at+s*(1+alpha*w[n:])])
+                        ac, adc = _fraction(wc[n:]), _fraction(zc/z)
+                        xt, st, ft, ht, at, mt, _ = _trial_point(
+                            x, s, ac, wc, obj_fn, con_fn, sides, mu, nu, r, ac*(A@wc),
+                            A, None, opts)
+                        row["trials"] += 1
+                        corrected_gain = (f-ft)+mu*np.log1p((st-s)/s).sum()
+                        corrected_gain += nu*(length_r-np.linalg.norm(np.r_[ht, at+st]))
+                        row["soc_ared"] = float(corrected_gain)
+                        if np.isfinite(mt) and corrected_gain > 0.:
+                            dy, dz_direct, alpha, az = yc, zc, ac, adc
+                            normw = np.linalg.norm(np.r_[wc[:n], s*wc[n:]])
+                            soc = accepted = True
+                            gain = length_r-np.linalg.norm(r+ac*(A@wc))
+                            curvature = max(0., .5*wc@(Q@wc))
+                            pred = nu*gain-ac*(b@wc+ac*curvature)
+                            ratio = corrected_gain/pred if pred > 0. else -np.inf
+                            row.update(ared=float(corrected_gain), stacked_ared=float(corrected_gain),
+                                       sigma=int(curvature > 0.),
+                                       eq_gain=float(np.linalg.norm(h)-np.linalg.norm(ht)),
+                                       slack_gain=float(np.linalg.norm(a+s)-np.linalg.norm(at+st)))
+                            break
+                        row["rejected_trials"] += 1
+                    if backtracks == 3:
+                        row["direct_test"] = "backtrack_limit"
+                        break
                 if method == "trust" and (not cg_backtrack or backtracks >= 11):
                     break
                 fraction *= .5
+                if wmno and method == "direct" and backtracks == 0 and row_previous.get("step") == "trust":
+                    fraction = min(fraction, radius/max(np.linalg.norm(np.r_[w[:n], s*w[n:]]), 1e-100))
                 backtracks += 1
             profile['trials'] += perf_counter()-tick
             if accepted:
@@ -768,6 +864,9 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                 accepted_norm = np.linalg.norm(np.r_[xt-x, (st-s)/s])
                 row.update(accepted_norm=float(accepted_norm), trial_radius=float(radius),
                            backtracks=backtracks)
+                if wmno and method == "direct" and not soc:
+                    normw = np.linalg.norm(np.r_[w[:n], s*w[n:]])
+                point_mu = mu
                 x, s, f, h, a = xt, st, ft, ht, at
                 if method == 'direct':
                     row["alpha_z"] = float(az)
@@ -791,16 +890,22 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                         candidate, candidate_sum = mt, 0.
                     if stale == 10:
                         ref, pred_sum = candidate, candidate_sum
-                if method == "trust" and radius_rule == "chiu":
+                if wmno and method == "direct":
+                    radius = 2*alpha*normw
+                elif wmno and method == "trust":
+                    growth = 7 if ratio >= .9 else 2 if ratio >= .3 else 0
+                    radius = max(radius, growth*accepted_norm)
+                elif method == "trust" and radius_rule == "chiu":
                     radius = _accepted_radius(radius, ratio, accepted_norm, backtracks > 0)
                 elif ratio >= .9 and alpha*normw >= .8*radius:
                     radius = min(1e5, 2.5*radius)
                 elif ratio < .2 and method == "trust":
                     radius *= .5
                 break
+        del solve
         row_previous = row
         if not accepted:
-            radius *= .25
+            radius = .25*min(radius, primal_max*normw) if wmno else .25*radius
             row['step'] = 'reject'
             if radius <= 1e-12:
                 # Record the terminal iterate on the next loop, just as on
