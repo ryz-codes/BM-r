@@ -217,7 +217,11 @@ def _normal_cg(A, residual, radius, limit):
 
 
 def _trust(proj, A, Q, b, r, radius, dense_limit, cg_max, normal_cg):
-    gn = proj.lift(-r*proj.scale)
+    if proj.factor is None and r.size:
+        # Inconsistent linearizations minimize the unweighted residual (3.11).
+        gn = lsmr(A, -r, atol=1e-11, btol=1e-11)[0]
+    else:
+        gn = proj.lift(-r*proj.scale)
     cap = .8*radius
     norm = np.linalg.norm(gn)
     if norm <= cap:
@@ -240,7 +244,7 @@ def _trust(proj, A, Q, b, r, radius, dense_limit, cg_max, normal_cg):
     gradient = b+Q@n
     if A.shape[1] <= dense_limit:
         N = linalg.null_space(A.toarray()) if A.shape[0] else np.eye(len(b))
-        return n + N @ _reduced_step(N.T@(Q@N), N.T@gradient, rad), n, 0
+        return n + N @ _reduced_step(N.T@(Q@N), N.T@gradient, rad), n, 0, "dense"
     t = np.zeros_like(n)
     rj = proj.project(gradient)
     d = -rj
@@ -248,19 +252,19 @@ def _trust(proj, A, Q, b, r, radius, dense_limit, cg_max, normal_cg):
     threshold = max(1e-20, min(.01, np.sqrt(rr))*rr*.01)
     for j in range(1, cg_max+1):
         if rr <= threshold:
-            return n+t, n, j-1
+            return n+t, n, j-1, "projected_gradient"
         q = Q @ d
         curv = d @ q
         boundary = _boundary(t, d, rad)
         if curv <= 0 or rr >= boundary*curv:
-            return n+t+boundary*d, n, j
+            return n+t+boundary*d, n, j, "negative_curvature" if curv <= 0 else "boundary"
         alpha = rr/curv
         t += alpha*d
         rj = proj.project(rj+alpha*q)
         new_rr = rj @ rj
         d = -rj+(new_rr/rr)*d
         rr = new_rr
-    return n+t, n, cg_max
+    return n+t, n, cg_max, "cg_limit"
 
 
 def _curvature_step(proj, Q, b, normal, trial, radius, seed, width, grad_width):
@@ -336,6 +340,43 @@ def _equal_duals(E, residual, projection=None):
     return scale*v
 
 
+def _violation(h, a_slack):
+    """The two block norms in (3.3), evaluated separately."""
+    return np.linalg.norm(h) + np.linalg.norm(a_slack)
+
+
+def _norm_slope(r, dr):
+    length = np.linalg.norm(r)
+    return r @ dr / length if length else np.linalg.norm(dr)
+
+
+def _fraction(relative_step):
+    return min(1., .995/max(1e-100, np.max(-relative_step, initial=0.)))
+
+
+def _ls_duals(projection, g, mu, m, k):
+    """Fit (3.2a,b) jointly, then shift the inequality block to strict positivity."""
+    gradient = np.r_[g, np.full(k, -mu)]
+    fitted = projection.multipliers(gradient)
+    z = fitted[m:].copy()
+    # The article leaves the positivity shift unspecified. Apply a common
+    # additive shift only if necessary, preserving the fitted free multipliers.
+    shift = 0.
+    if z.size and z.min() <= 0.:
+        shift = -z.min() + np.sqrt(np.finfo(float).eps)*max(1., _inf(z))
+        z += shift
+    return fitted[:m], z, float(shift)
+
+
+def _hessian(sides, x, y, z, hess_fn, hess_struct):
+    n = len(x)
+    if hess_fn is None:
+        return sparse.csr_matrix((n, n))
+    lam, _, _ = sides.duals(y, z)
+    lower = sparse.csr_matrix((hess_fn(x, lam, 1.), hess_struct), shape=(n,n))
+    return (lower + lower.T - sparse.diags(lower.diagonal())).tocsr()
+
+
 def _trial_point(x, s, alpha, w, obj_fn, con_fn, sides, mu, nu,
                  residual, linear_change, A, projection, opts):
     """Evaluate a scaled trial and optional bounded feasibility corrections."""
@@ -347,10 +388,10 @@ def _trial_point(x, s, alpha, w, obj_fn, con_fn, sides, mu, nu,
     ht, at = sides.values(xt,con_fn)
     soc = False
     rt = np.r_[ht, at+st]
-    mt = ft-mu*np.log(st).sum()+nu*np.linalg.norm(rt)
+    mt = ft-mu*np.log(st).sum()+nu*_violation(ht, at+st)
     # Curved constraints can spoil a good tangential model step
     # (the Maratos effect). Reuse the normal-step factor for SOC.
-    if (projection is not None and opts.get("second_order", True)
+    if (projection is not None and opts.get("second_order", False)
             and np.linalg.norm(rt) > np.linalg.norm(linear_residual)):
         nonlinear_error = rt-residual-linear_change
         corr = projection.lift(-projection.scale*nonlinear_error)
@@ -363,17 +404,17 @@ def _trial_point(x, s, alpha, w, obj_fn, con_fn, sides, mu, nu,
         sc = np.maximum(.005*s, st+fraction*s*corr[n:])
         hc, ac = sides.values(xc, con_fn)
         fc = float(obj_fn(xc))
-        mc = fc-mu*np.log(sc).sum()+nu*np.linalg.norm(np.r_[hc,ac+sc])
+        mc = fc-mu*np.log(sc).sum()+nu*_violation(hc, ac+sc)
         if mc < mt:
             xt, st, ht, at, ft, mt = xc, sc, hc, ac, fc, mc
             soc = True
-    if projection is not None and opts.get("slack_correction", True):
+    if projection is not None and opts.get("slack_correction", False):
         # Increasing an undersized slack up to -a improves BOTH
         # feasibility and the barrier; bound this correction.
         inc = np.maximum(0., -at-st)
         fraction = min(1., .5*alpha*normw/max(1e-100, np.linalg.norm(inc/s)))
         st = st+fraction*inc
-        mt = ft-mu*np.log(st).sum()+nu*np.linalg.norm(np.r_[ht,at+st])
+        mt = ft-mu*np.log(st).sum()+nu*_violation(ht, at+st)
     return xt, st, ft, ht, at, mt, soc
 
 
@@ -407,6 +448,12 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
     radius = opts.get("initial_radius", 1.)
     dense_limit = opts.get("dense_limit", 96)
     cg_max = opts.get("cg_max", 30)
+    eta = opts.get("eta", .05)
+    alpha_min = opts.get("alpha_min", 1e-6)
+    if not (0 < eta < 1 and 0 < alpha_min < 1):
+        raise ValueError("eta and alpha_min must lie strictly between zero and one")
+    nonmonotone = opts.get("nonmonotone", False)
+    cg_backtrack = opts.get("cg_backtracking", False)
     if min(tol, mu, radius, opts.get("slack_init", .01)) <= 0:
         raise ValueError("Barriers, radii, slack initialization and tolerance must be positive")
     if maxiter < 0 or cg_max < 1 or dense_limit < 0:
@@ -439,7 +486,7 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
     row_previous = {}
     ordering = {}
     last_shift = 0.
-    probe_width = opts.get("curvature_probe", 4)
+    probe_width = opts.get("curvature_probe", 0)
     probe_seed = np.random.default_rng(0).standard_normal(n+k)
     ref = None
     pred_sum = 0.
@@ -454,25 +501,21 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
         g = np.asarray(grad_fn(x), dtype=float)
         A = sparse.bmat([[E, sparse.csr_matrix((m,k))], [B,sparse.diags(s)]], format="csr")
         projection = None
-        projected_residual = np.inf
         profile["callbacks"] += perf_counter()-tick
         tick = perf_counter()
+        fitted_here = False
+        ls_shift = None
         if fit_duals:
-            if not newton_only:
-                z = mu/s
-            fit_inequality = estimate_duals and (not newton_only or iteration == 0)
-            # The barrier forcing test uses a projected residual even when
-            # the diagnostic policy keeps the iterated multipliers fixed.
-            if fit_inequality or (newton_only and opts.get("inexact_barrier", True)):
+            if estimate_duals and (not newton_only or iteration == 0):
                 projection = _Projection(A)
-                barrier_grad = np.r_[g, np.full(k, -mu)]
-                fitted = projection.multipliers(barrier_grad)
-                projected_residual = _inf(barrier_grad+A.T@fitted)
-                # Safeguard the primal-dual model about the central multipliers.
-                if fit_inequality:
-                    z = np.clip(fitted[m:], z/100., 100.*z)
-            if not newton_only and not (dual_policy == "zero_start" and iteration == 0):
-                y = _equal_duals(E, g+B.T@z, projection)
+                fit_y, z, ls_shift = _ls_duals(projection, g, mu, m, k)
+                fitted_here = True
+                if not newton_only and not (dual_policy == "zero_start" and iteration == 0):
+                    y = fit_y
+            elif not newton_only:
+                z = mu/s
+                if not (dual_policy == "zero_start" and iteration == 0):
+                    y = _equal_duals(E, g+B.T@z)
             fit_duals = False
         profile["dual_fit"] += perf_counter()-tick
         tick = perf_counter()
@@ -487,11 +530,17 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                    radius=radius, penalty=nu, step="stop", trials=0, cg=0, rejected_trials=0)
         row["eq_dual_inf"] = _inf(y)
         row["eq_dual_norm"] = float(np.linalg.norm(y))
+        if ls_shift is not None:
+            row["ls_shift"] = ls_shift
         trace.append(row)
-        if np.isfinite(projected_residual):
-            row["projected_dual"] = projected_residual
+        row["eq_feas"] = _inf(h)
+        row["slack_feas"] = _inf(a+s)
+        row["barrier_kkt"] = max(feas, station, _inf(s*z-mu))
+        row["complementarity"] = comp
         returned_comp = _inf(a*(mu/s))
-        if max(feas, station, central_station, returned_comp, mu if k else 0.) <= tol:
+        if status == -2:
+            break
+        if max(feas, station, comp, central_station, returned_comp, mu if k else 0.) <= tol:
             status = 0
             break
         if process_time()-cpu_start >= opts.get("max_cpu_time", np.inf):
@@ -499,13 +548,8 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
             break
         if iteration == maxiter:
             break
-        central = max(feas, station, _inf(s*z-mu)) <= 5*mu
-        # The subproblem is an equality-constrained smooth barrier in (x,s).
-        # Its scaled projected gradient measures stationarity without requiring
-        # an accurate componentwise multiplier estimate at an early stage.
-        if opts.get("inexact_barrier", True):
-            central |= max(feas, projected_residual) <= np.sqrt(mu)
-        if k and mu > .1*tol and central:
+        central = row["barrier_kkt"] <= mu
+        if k and mu > .1*tol and central and row_previous.get("step") != "reject":
             new_mu = max(.1*tol, min(.2*mu, mu**1.5))
             if opts.get("barrier_rule", "monotone") == "predictor" and 'affine_ratio' in row_previous:
                 new_mu = max(.1*tol, min(.8*mu, mu*row_previous['affine_ratio']**3))
@@ -513,56 +557,58 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
             radius = max(radius, opts.get("initial_radius", 1.))
             row["next_mu"] = mu
             ref = None
-        lam, zl, zu = sides.duals(y, z)
-        if hess_fn is not None:
-            lower = sparse.csr_matrix((hess_fn(x, lam, 1.), hess_struct), shape=(n,n))
-            H = (lower+lower.T-sparse.diags(lower.diagonal())).tocsr()
-        else:
-            H = sparse.csr_matrix((n,n))
+            fitted_here = False
+        H = _hessian(sides, x, y, z, hess_fn, hess_struct)
         Q = sparse.block_diag((H,sparse.diags(s*z)), format="csr")
         b = np.r_[g, np.full(k, -mu)]
         profile['callbacks'] += perf_counter()-tick
         tick = perf_counter()
-        K = sparse.bmat([[H,E.T,B.T],[E,sparse.csr_matrix((m,m)),None],
-                         [B,None,-sparse.diags(s/z)]], format="csc")
-        solve, neg, kind = _factor(K, dense_limit, ordering)
-        row.update(inertia=neg, required=m+k, factor=kind, complementarity=comp)
-        if opts.get("modified_direct", False) and not opts.get("trust_only", False):
-            row["shift"] = 0.
-            if solve is None or neg != m+k:
-                del solve
-                initial = last_shift/3 if last_shift else 1e-4*max(1., _inf(H.data))
-                K, solve, attempts = _modified_factor(
-                    K, n, m+k, max(1e-12, initial), dense_limit, ordering)
-                row["refactors"] = attempts
-                if solve is not None:
-                    last_shift, neg, _ = attempts[-1]
-                    row["shift"] = last_shift
-            else:
-                last_shift = 0.
         direct = None
-        row["direct_test"] = "unreliable_factor" if solve is None else "wrong_inertia"
-        if solve is not None and neg == m+k:
-            rhs = -np.r_[dual, h, a+mu/z]
-            step = solve(rhs)
-            row["direct_test"] = "linear_residual"
-            if _inf(K@step-rhs) <= 1e-7*max(1., _inf(rhs)):
-                row["direct_test"] = "eligible"
-                dx = step[:n]
-                direct = np.r_[dx, (-(a+s)-B@dx)/s]
-                dy = step[n:n+m]
-                dz_direct = step[n+m:]
-                if k and opts.get("barrier_rule") == "predictor":
-                    affine = solve(-np.r_[dual, h, a])
-                    ds = -(a+s)-B@affine[:n]
-                    dz = affine[n+m:]
-                    ap = min(1., 1/max(1., (-ds/s).max()))
-                    az = min(1., 1/max(1., (-dz/z).max()))
-                    row['affine_ratio'] = float(np.clip((s+ap*ds)@(z+az*dz)/(k*mu), 0., 1.))
+        retry_cg = row_previous.get("step") == "reject" or opts.get("trust_only", False)
+        if retry_cg:
+            solve = None
+            row["direct_test"] = "cg_retry" if row_previous.get("step") == "reject" else "trust_only"
+        else:
+            K = sparse.bmat([[H,E.T,B.T],[E,sparse.csr_matrix((m,m)),None],
+                             [B,None,-sparse.diags(s/z)]], format="csc")
+            solve, neg, kind = _factor(K, dense_limit, ordering)
+            row.update(inertia=neg, required=m+k, factor=kind, complementarity=comp)
+            if opts.get("modified_direct", False):
+                row["shift"] = 0.
+                if solve is None or neg != m+k:
+                    del solve
+                    initial = last_shift/3 if last_shift else 1e-4*max(1., _inf(H.data))
+                    K, solve, attempts = _modified_factor(
+                        K, n, m+k, max(1e-12, initial), dense_limit, ordering)
+                    row["refactors"] = attempts
+                    if solve is not None:
+                        last_shift, neg, _ = attempts[-1]
+                        row["shift"] = last_shift
+                else:
+                    last_shift = 0.
+            row["direct_test"] = "unreliable_factor" if solve is None else "wrong_inertia"
+            if solve is not None and neg == m+k:
+                rhs = -np.r_[dual, h, a+mu/z]
+                step = solve(rhs)
+                row["direct_test"] = "linear_residual"
+                if _inf(K@step-rhs) <= 1e-7*max(1., _inf(rhs)):
+                    row["direct_test"] = "eligible"
+                    dx = step[:n]
+                    direct = np.r_[dx, (-(a+s)-B@dx)/s]
+                    dy = step[n:n+m]
+                    dz_direct = step[n+m:]
+                    if k and opts.get("barrier_rule") == "predictor":
+                        affine = solve(-np.r_[dual, h, a])
+                        ds = -(a+s)-B@affine[:n]
+                        dz = affine[n+m:]
+                        ap = min(1., 1/max(1., (-ds/s).max()))
+                        az = min(1., 1/max(1., (-dz/z).max()))
+                        row['affine_ratio'] = float(np.clip((s+ap*ds)@(z+az*dz)/(k*mu), 0., 1.))
         del solve
         profile['factor'] += perf_counter()-tick
         row["dual_norm"] = float(np.linalg.norm(np.r_[y,z]))
         length_r = np.linalg.norm(r)
+        violation = _violation(h, a+s)
         F = f-mu*np.log(s).sum()
         accepted = False
         for method in ("direct","trust"):
@@ -574,46 +620,91 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                 tick = perf_counter()
                 if projection is None:
                     projection = _Projection(A)
-                w, normal, row['cg'] = _trust(projection,A,Q,b,r,radius,dense_limit,cg_max,
-                                                   opts.get("normal_cg", 12))
+                if estimate_duals and not newton_only and not fitted_here:
+                    y, z, row["ls_shift"] = _ls_duals(projection, g, mu, m, k)
+                    H = _hessian(sides, x, y, z, hess_fn, hess_struct)
+                    Q = sparse.block_diag((H, sparse.diags(s*z)), format="csr")
+                w, normal, row["cg"], row["cg_stop"] = _trust(
+                    projection, A, Q, b, r, radius, opts.get("exact_tangent_limit", 0),
+                    cg_max, opts.get("normal_cg", 0))
                 if probe_width and len(w) > dense_limit:
                     w, probe_seed, row["ritz_min"] = _curvature_step(
                         projection, Q, b, normal, w, radius, probe_seed, probe_width,
                         opts.get("gradient_krylov", 0))
                 profile['trust'] += perf_counter()-tick
             tick = perf_counter()
-            alpha = min(1., .995/max(1e-100, np.max(-w[n:], initial=0.)))
-            slope, quad = b @ w, .5*(w @ (Q@w))
+            primal_max = _fraction(w[n:])
+            dual_max = _fraction(dz_direct/z) if method == "direct" else 1.
+            if method == "direct":
+                row.update(alpha_s_max=primal_max, alpha_z_max=dual_max)
+                if min(primal_max, dual_max) <= alpha_min:
+                    row["direct_test"] = "fraction_too_small"
+                    continue
+            slope = b @ w
+            quad = .5*(w @ (Q@w))
+            sigma = int(method == "trust" or quad > 0.)
             aw = A@w
             normw = np.linalg.norm(w)
-            for backtracks in range(12):
-                row['trials'] += 1
-                cost = alpha*(slope+alpha*quad)
+            # Choose nu once for the proposed step (after slack truncation in CG).
+            model_alpha = primal_max if method == "trust" else 1.
+            gain = length_r-np.linalg.norm(r+model_alpha*aw)
+            cost = model_alpha*(slope+model_alpha*sigma*quad)
+            if cost > .9*nu*gain:
+                if gain <= 0.:
+                    # Increasing nu cannot enforce (3.17) for this direction.
+                    row["penalty_model_fail"] = method
+                    if method == "direct":
+                        row["direct_test"] = "penalty_model"
+                    continue
+                nu = max(2*nu, 1.5*cost/gain)
+                ref = None
+            merit = F+nu*violation
+            if ref is None:
+                ref = best = candidate = merit
+                pred_sum = candidate_sum = 0.
+                stale = 0
+            derivative = slope+nu*(_norm_slope(h, aw[:m])+_norm_slope(a+s, aw[m:]))
+            fraction = 1.
+            backtracks = 0
+            while True:
+                alpha = fraction*primal_max
+                az = fraction*dual_max
+                if method == "direct" and min(alpha, az) <= alpha_min:
+                    row["direct_test"] = "line_search_too_small"
+                    break
+                row["trials"] += 1
                 gain = length_r-np.linalg.norm(r+alpha*aw)
-                if gain > 1e-12*max(1.,length_r) and cost > .9*nu*gain:
-                    nu = max(2*nu, 1.5*cost/gain)
-                    ref = None
-                merit = F+nu*length_r
-                if ref is None:
-                    ref = best = candidate = merit
-                    pred_sum = candidate_sum = 0.
-                    stale = 0
-                pred = nu*gain-cost
+                pred = nu*gain-alpha*(slope+alpha*sigma*quad)
                 xt, st, ft, ht, at, mt, soc = _trial_point(
                     x, s, alpha, w, obj_fn, con_fn, sides, mu, nu, r, alpha*aw,
                     A, projection if method == "trust" else None, opts)
-                fuzz = 10*np.finfo(float).eps*max(1.,abs(merit))
-                ratio = (merit-mt+fuzz)/(pred+fuzz) if pred >= 0 else -np.inf
-                if opts.get('nonmonotone', True) and pred > 0:
-                    ratio = max(ratio, (ref-mt+fuzz)/(pred_sum+pred+fuzz))
-                if np.isfinite(mt) and ratio >= .05:
+                # Group differences to retain tiny decreases near a solution.
+                barrier_gain = (f-ft) + mu*np.log1p((st-s)/s).sum()
+                ared = barrier_gain + nu*(violation-_violation(ht, at+st))
+                row["stacked_ared"] = float(barrier_gain + nu*(length_r-np.linalg.norm(np.r_[ht, at+st])))
+                row["eq_gain"] = float(np.linalg.norm(h)-np.linalg.norm(ht))
+                row["slack_gain"] = float(np.linalg.norm(a+s)-np.linalg.norm(at+st))
+                ratio = ared/pred if pred > 0. else -np.inf
+                if nonmonotone and pred > 0. and pred_sum+pred > 0.:
+                    ratio = max(ratio, (ref-mt)/(pred_sum+pred))
+                if method == "direct":
+                    row["armijo_slope"] = float(derivative)
+                    sufficient = derivative <= 0. and ared >= -eta*alpha*derivative
+                else:
+                    sufficient = ratio >= eta
+                row.update(ared=float(ared), predicted=float(pred), sigma=sigma,
+                           penalty_used=float(nu), predicted_feas_gain=float(gain))
+                if np.isfinite(mt) and sufficient:
                     accepted = True
                     break
-                row["rejected_trials"] = row.get("rejected_trials", 0)+1
-                alpha *= .5
+                row["rejected_trials"] += 1
+                if method == "trust" and (not cg_backtrack or backtracks >= 11):
+                    break
+                fraction *= .5
+                backtracks += 1
             profile['trials'] += perf_counter()-tick
             if accepted:
-                row.update(step=method, alpha=float(alpha), ratio=float(ratio), predicted=float(pred),
+                row.update(step=method, alpha=float(alpha), ratio=float(ratio) if np.isfinite(ratio) else None, predicted=float(pred),
                            predicted_feas_gain=float(gain), step_norm=float(normw))
                 row["soc"] = soc
                 accepted_norm = np.linalg.norm(np.r_[xt-x, (st-s)/s])
@@ -621,8 +712,8 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                            backtracks=backtracks)
                 x, s, f, h, a = xt, st, ft, ht, at
                 if method == 'direct':
-                    y += alpha*dy
-                    az = min(alpha, .995/max(1e-100, np.max(-dz_direct/z, initial=0.)))
+                    row["alpha_z"] = float(az)
+                    y += az*dy
                     z += az*dz_direct
                 else:
                     fit_duals = True
@@ -650,8 +741,9 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
             radius *= .25
             row['step'] = 'reject'
             if radius <= 1e-12:
+                # Record the terminal iterate on the next loop, just as on
+                # convergence and CPU/iteration limits. A rejected trial counts.
                 status = -2
-                break
     if status != 0 and not newton_only:
         # The certificate consumes central inequality multipliers. Refit the
         # free multipliers for that same vector on an interrupted solve.

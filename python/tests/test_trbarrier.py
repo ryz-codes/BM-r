@@ -8,6 +8,7 @@ from scipy import sparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bmr.trbarrier import solve_trbarrier, _reduced_step, _factor, _accepted_radius, _modified_factor
+from bmr.trbarrier import _violation, _norm_slope, _Projection, _ls_duals
 from bmr.ipopt_common import solve_ipopt
 
 
@@ -146,6 +147,61 @@ def test_radius_and_dual_controls():
     assert info["status"] == 0 and info["trace"][-1]["eq_dual_inf"] > 0
 
 
+def test_section_three():
+    # Separate block norms in (3.3), one stacked norm in (3.15).
+    eq, slack = np.array([3.]), np.array([4.])
+    assert _violation(eq, slack) == 7. and np.linalg.norm(np.r_[eq,slack]) == 5.
+    assert _norm_slope(np.zeros(2), np.array([3.,4.])) == 5.
+    # Joint LS on stationarity and scaled complementarity before the
+    # positivity shift. The free coordinate must remain at its LS value.
+    A = sparse.csr_matrix([[2., -1., 0., 0.], [4., 1., .5, 0.], [0., 3., 0., 2.]])
+    g = np.array([3., -2.])
+    raw = np.linalg.lstsq(A.T.toarray(), -np.r_[g, -.1, -.1], rcond=None)[0]
+    y, z, shift = _ls_duals(_Projection(A), g, .1, 1, 2)
+    np.testing.assert_allclose(y, raw[:1], atol=1e-12)
+    np.testing.assert_allclose(z-shift, raw[1:], atol=1e-12)
+    assert z.min() > 0.
+    # HS071 has different initial primal and dual boundary caps.
+    info = solve_trbarrier(*problem("hs071"), ipopt_options={"max_iter":1})[2]
+    row = info["trace"][0]
+    assert row["step"] == "direct" and row["alpha_z"] < row["alpha"]
+    np.testing.assert_allclose(row["alpha"]/row["alpha_s_max"], row["alpha_z"]/row["alpha_z_max"])
+    guarded = solve_trbarrier(*problem("hs071"), ipopt_options={"max_iter":1, "alpha_min":.25})[2]
+    assert guarded["trace"][0]["direct_test"] == "fraction_too_small"
+    # Negative curvature normal to a full-rank equality is compatible with
+    # correct saddle inertia. (3.18) omits this curvature in the direct model.
+    args = ([1.], [-np.inf], [np.inf], [0.], [0.], lambda x: -x[0]**2,
+            lambda x: -2*x, lambda x: x.copy(), lambda x: [1.], ([0], [0]),
+            lambda x, lam, sig: [-2*sig], ([0], [0]))
+    row = solve_trbarrier(*args)[2]["trace"][0]
+    assert row["step"] == "direct" and row["sigma"] == 0
+    assert row["penalty_used"] > row["penalty"]
+    assert row["predicted"] >= .1*row["penalty_used"]*row["predicted_feas_gain"]
+    # Radius exhaustion includes its last rejected trial in the iteration count.
+    args = ([0.], [-np.inf], [np.inf], [0.], [0.], lambda x: 0.,
+            lambda x: np.zeros(1), lambda x: np.ones(1), lambda x: [], ([], []))
+    _, _, info, history = solve_trbarrier(*args, constant_linear=True, ipopt_options={"initial_radius":1e-11})
+    assert info["status"] == -2 and len(history) == info["iterations"]+1
+    assert [r["step"] for r in info["trace"]] == ["reject", "reject", "stop"]
+    # Pure dual progress at a feasible, primal-stationary iterate satisfies
+    # Armijo with zero derivative and unchanged merit after a barrier decrease.
+    args = ([0.], [-np.inf], [np.inf], [0., -np.inf], [0., 0.],
+            lambda x: 0., lambda x: np.zeros(1), lambda x: np.r_[x, -1.],
+            lambda x: [1.], ([0], [0]))
+    info = solve_trbarrier(*args, constant_linear=True)[2]
+    assert info["status"] == 0 and info["trace"][0]["step"] == "direct"
+    assert info["trace"][0]["ared"] == 0.
+    info = solve_trbarrier(*problem("indefinite"))[2]
+    rows = info["trace"]
+    assert rows[0]["step"] == "reject" and rows[1]["direct_test"] == "cg_retry"
+    for r in rows[:-1]:
+        if r["step"] == "trust":
+            assert r["sigma"] == 1 and r["ared"] >= .05*r["predicted"]
+            assert r["predicted"] >= .1*r["penalty_used"]*r["predicted_feas_gain"] - 1e-12
+        if "next_mu" in r:
+            assert r["barrier_kkt"] <= r["mu"]
+
+
 def test_fixed_and_two_sided():
     # For the same finite constraint, activating opposite sides reverses
     # mult_g. A fixed variable contributes unrestricted signed stationarity.
@@ -192,6 +248,7 @@ if __name__ == "__main__":
     parser.add_argument("--reference", nargs=2, metavar=("IPOPT_JSON", "TR_JSON"))
     options = parser.parse_args()
     test_hard_case()
+    test_section_three()
     test_fixed_and_two_sided()
     test_radius_and_dual_controls()
     test_sparse_inertia_and_cached_solve()
