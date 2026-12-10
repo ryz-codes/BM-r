@@ -8,6 +8,7 @@ from scipy import sparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bmr.trbarrier import solve_trbarrier, _reduced_step, _factor, _accepted_radius, _direct_system
+from bmr.trbarrier import _safeguard_duals, _barrier_scales
 from bmr.trbarrier import _violation, _norm_slope, _Projection, _ls_duals
 from bmr.ipopt_common import solve_ipopt
 
@@ -179,6 +180,28 @@ def test_direct_duals_at_limit():
     assert end["returned_dual_source"] == "primal_dual_step"
 
 
+def test_barrier_safeguards():
+    s = np.array([2., 1e-22, 1e2])
+    z = np.array([1e-30, 1e30, 1e-5])
+    assert _safeguard_duals(s, z, .001) == (1, 1)
+    np.testing.assert_allclose(s*z/.001, [1e-10, 1e10, 1.], rtol=1e-15, atol=0.)
+    assert _safeguard_duals(s, z, .001) == (0, 0)
+    np.testing.assert_allclose(_barrier_scales(np.array([-2000.]), np.array([20., 1000.])),
+                               [(2000.+2040.)/500., 1020./200.])
+    assert _barrier_scales(np.array([]), np.array([])) == (1., 1.)
+    # A scaled stage can pass while the original stationarity is above mu.
+    args = ([0.], [-np.inf], [np.inf], [0., -np.inf], [0., 1.],
+            lambda x: -1e6*x[0], lambda x: np.array([-1e6]),
+            lambda x: np.r_[x[0], 0.], lambda x: [1.], ([0], [0]))
+    warm = dict(lagrange=np.array([1e6+.01, .001]), zl=np.zeros(1), zu=np.zeros(1))
+    _, _, info, _ = solve_trbarrier(*args, warm_start=warm, constant_linear=True,
+                                    ipopt_options={"max_iter":1})
+    row = info["trace"][0]
+    assert row["scaled_barrier_kkt"] <= row["mu"] < row["barrier_kkt"]
+    np.testing.assert_allclose(row["next_mu"], row["mu"]**1.5)
+    assert info["status"] != 0
+
+
 def test_radius_and_dual_controls():
     assert _accepted_radius(1., .1, 1., False) == 1.
     assert _accepted_radius(1., .8, 1., False) == 1.
@@ -254,7 +277,7 @@ def test_section_three():
             assert r["sigma"] == 1 and r["ared"] >= .05*r["predicted"]
             assert r["predicted"] >= .1*r["penalty_used"]*r["predicted_feas_gain"] - 1e-12
         if "next_mu" in r:
-            assert r["barrier_kkt"] <= r["mu"]
+            assert r["scaled_barrier_kkt"] <= r["mu"]
 
 
 def test_fixed_and_two_sided():
@@ -305,6 +328,7 @@ if __name__ == "__main__":
     test_hard_case()
     test_section_three()
     test_fixed_and_two_sided()
+    test_barrier_safeguards()
     test_radius_and_dual_controls()
     test_sparse_inertia_and_cached_solve()
     test_modified_direct()

@@ -395,6 +395,26 @@ def _ls_duals(projection, g, mu, m, k):
     return fitted[:m], z, float(shift)
 
 
+def _safeguard_duals(s, z, mu):
+    """Project side multipliers onto the Wächter–Biegler (16) interval."""
+    center = mu/s
+    lower, upper = center/1e10, center*1e10
+    low = int(np.count_nonzero(z < lower))
+    high = int(np.count_nonzero(z > upper))
+    np.clip(z, lower, upper, out=z)
+    return low, high
+
+
+def _barrier_scales(y, z):
+    """Dual and complementarity scales for the explicit slack formulation."""
+    # The equality multipliers are (y,z) and the slack bound multipliers
+    # are z; the eliminated slack-stationarity equation is identically zero.
+    side_norm = np.linalg.norm(z, 1)
+    sd = (np.linalg.norm(y, 1)+2*side_norm)/(100*max(1, len(y)+2*len(z)))
+    sc = side_norm/(100*max(1, len(z)))
+    return max(1., sd), max(1., sc)
+
+
 def _hessian(sides, x, y, z, hess_fn, hess_struct):
     n = len(x)
     if hess_fn is None:
@@ -548,6 +568,9 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                 if not (dual_policy == "zero_start" and iteration == 0):
                     y = _equal_duals(E, g+B.T@z)
             fit_duals = False
+        # At an accepted iterate use the new slacks and the actual updated
+        # multipliers (including any CG fit) before testing KKT or exporting.
+        clips_low, clips_high = _safeguard_duals(s, z, mu)
         profile["dual_fit"] += perf_counter()-tick
         tick = perf_counter()
         r = np.r_[h, a+s]
@@ -569,6 +592,11 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
         row["eq_feas"] = _inf(h)
         row["slack_feas"] = _inf(a+s)
         row["barrier_kkt"] = max(feas, station, _inf(s*z-mu))
+        sd, sc = _barrier_scales(y, z)
+        row.update(scaled_barrier_kkt=max(feas, station/sd, _inf(s*z-mu)/sc),
+                   station_scale=sd, comp_scale=sc, clips_low=clips_low, clips_high=clips_high,
+                   min_product_ratio=float(np.min(s*z)/mu) if k else None,
+                   max_product_ratio=comp/mu if k else None)
         row["complementarity"] = comp
         returned_comp = _inf(a*z)
         if status == -2:
@@ -581,7 +609,7 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
             break
         if iteration == maxiter:
             break
-        central = row["barrier_kkt"] <= mu
+        central = row["scaled_barrier_kkt"] <= mu
         if k and mu > .1*tol and central and row_previous.get("step") != "reject":
             new_mu = max(.1*tol, min(.2*mu, mu**1.5))
             if opts.get("barrier_rule", "monotone") == "predictor" and 'affine_ratio' in row_previous:
@@ -589,6 +617,8 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
             mu = new_mu
             radius = max(radius, opts.get("initial_radius", 1.))
             row["next_mu"] = mu
+            row["stage_clips_low"], row["stage_clips_high"] = _safeguard_duals(s, z, mu)
+            dual = g+E.T@y+B.T@z
             ref = None
             fitted_here = False
         H = _hessian(sides, x, y, z, hess_fn, hess_struct)
@@ -647,6 +677,7 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                 if estimate_duals and not newton_only and not fitted_here:
                     dual_source = "cg_fit"
                     y, z, row["ls_shift"] = _ls_duals(projection, g, mu, m, k)
+                    row["cg_clips_low"], row["cg_clips_high"] = _safeguard_duals(s, z, mu)
                     H = _hessian(sides, x, y, z, hess_fn, hess_struct)
                     Q = sparse.block_diag((H, sparse.diags(s*z)), format="csr")
                 w, normal, row["cg"], row["cg_stop"] = _trust(
