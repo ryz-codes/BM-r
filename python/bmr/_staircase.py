@@ -94,7 +94,7 @@ def _attempt(args, p, norm, full, x, pgd, nx):
             model.report_kkt(x, lam)
             print(f"rank {rank}, objective {obj:.10g}, bound {lower:.10g}, gap {gap:.3g}")
         if (feas <= FEAS_TOL or rank == p["MaxSearchRank"]
-                or (p["Solver"] == "trbarrier" and info["status"] == -4)):
+                or (p["Solver"] == "trbarrier" and info["status"] in (-3, -4))):
             break
         x = np.r_[x, 0.01*(eigvec[0]*u+eigvec[1:])]
         if p["WarmStartDuals"]:

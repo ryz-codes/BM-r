@@ -7,7 +7,7 @@ import numpy as np
 from scipy import sparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bmr.trbarrier import solve_trbarrier, _reduced_step, _factor, _accepted_radius, _modified_factor
+from bmr.trbarrier import solve_trbarrier, _reduced_step, _factor, _accepted_radius, _direct_system
 from bmr.trbarrier import _violation, _norm_slope, _Projection, _ls_duals
 from bmr.ipopt_common import solve_ipopt
 
@@ -86,7 +86,7 @@ def check(name, compare=False):
     np.testing.assert_allclose(f,goal,atol=3e-5)
     assert np.all(info['mult_x_L']>=0) and np.all(info['mult_x_U']>=0)
     if name=="indefinite":
-        assert info['mult_g'][0]>=0 and any(r['step']=='trust' for r in info['trace'])
+        assert info['mult_g'][0]>=0 and any(r.get("shift", 0) > 0 and r["step"] == "direct" for r in info["trace"])
 
 
 def test_small_problems():
@@ -119,12 +119,64 @@ def test_modified_direct():
     # Verify the multiplier against the original objective and constraint.
     np.testing.assert_allclose(args[6](x) + 2*x*info["mult_g"][0], 0., atol=1e-6)
     assert info["mult_g"][0] >= 0
-    assert info["trace"][-2]["shift"] == 0
+    # The next attempt starts below the last correct shift, without paying
+    # for an unshifted factorization at every iteration.
+    assert info["trace"][1]["refactors"][0][0] == row["shift"]/3
+    assert all(r["factorizations"] == len(r.get("refactors", [])) for r in info["trace"])
     # A zero equality row stays singular for every primal perturbation.
     K = sparse.diags([-1., 0.], format="csc")
-    _, solve, attempts = _modified_factor(K, 1, 1, .1, 8, {})
-    assert solve is None and len(attempts) == 10
+    _, solve, attempts, _ = _direct_system(K, 1, 1, 1., 0., 8, {}, np.ones(2), True)
+    assert solve is None and len(attempts) == 12
     assert all(kind == "singular" for _, _, kind in attempts)
+
+
+def test_equilibrated_inertia():
+    # Positive diagonal congruence spreads the original pivots over 40 orders
+    # of magnitude. Store explicit zeros and exercise the cached sparse order.
+    K = sparse.csc_matrix(([1e-20, 0., 0., -1e20], [0, 1, 0, 1], [0, 2, 4]),
+                          shape=(2, 2))
+    rhs = np.array([2., 3.])
+    order = {}
+    for _ in range(2):
+        step, _, attempts, err = _direct_system(K, 1, 1, 1., 0., 0, order, rhs, True)
+        assert attempts == [(0., 1, "symmetric_lu")] and err < 1e-12
+        np.testing.assert_allclose(K @ step, rhs, rtol=1e-12)
+    assert K.nnz == 4 and "p" in order
+
+
+def test_direct_duals_at_limit():
+    # Reconstruct the initial HS071 Newton update independently using a dense
+    # solve. Check every exported multiplier after an interrupted direct step.
+    args = problem("hs071")
+    x0, lo, hi, cl, _, _, grad, con, jac, ij, hess, he = args
+    x, _, info, _ = solve_trbarrier(*args, ipopt_options={"max_iter": 1})
+    row, end = info["trace"]
+    assert row["step"] == "direct" and info["status"] == -1
+    J = np.empty((2, 4))
+    J[ij] = jac(x0)
+    E = J[1:]
+    B = np.vstack((np.eye(4), -J[:1], -np.eye(4)))
+    a = np.r_[x0-hi, cl[0]-con(x0)[0], lo-x0]
+    s = np.maximum(-a, .01)
+    A = np.block([[E, np.zeros((1, len(s)))], [B, np.diag(s)]])
+    mu = row["mu"]
+    multipliers = np.linalg.lstsq(A.T, -np.r_[grad(x0), np.full(len(s), -mu)], rcond=None)[0]
+    y, z = multipliers[:1], multipliers[1:]+row["ls_shift"]
+    H = np.zeros((4, 4))
+    H[he] = hess(x0, np.r_[-z[4], y], 1.)
+    H += np.tril(H, -1).T + row["shift"]*np.eye(4)
+    K = np.block([[H, E.T, B.T], [E, np.zeros((1, 1+len(s)))],
+                  [B, np.zeros((len(s), 1)), -np.diag(s/z)]])
+    d = np.linalg.solve(K, -np.r_[grad(x0)+E.T@y+B.T@z, con(x0)[1]-cl[1], a+mu/z])
+    expected = z+row["alpha_z"]*d[5:]
+    np.testing.assert_allclose(x, x0+row["alpha"]*d[:4], atol=1e-12)
+    np.testing.assert_allclose(info["mult_g"], [-expected[4], y[0]+row["alpha_z"]*d[4]],
+                               atol=1e-10)
+    np.testing.assert_allclose(info["mult_x_L"], expected[5:], atol=1e-10)
+    np.testing.assert_allclose(info["mult_x_U"], expected[:4], atol=1e-10)
+    np.testing.assert_allclose(end["min_side_multiplier"], min(expected), atol=1e-10)
+    assert min(expected) > 0 and end["returned_dual"] == end["dual"]
+    assert end["returned_dual_source"] == "primal_dual_step"
 
 
 def test_radius_and_dual_controls():
@@ -180,9 +232,12 @@ def test_section_three():
     # Radius exhaustion includes its last rejected trial in the iteration count.
     args = ([0.], [-np.inf], [np.inf], [0.], [0.], lambda x: 0.,
             lambda x: np.zeros(1), lambda x: np.ones(1), lambda x: [], ([], []))
-    _, _, info, history = solve_trbarrier(*args, constant_linear=True, ipopt_options={"initial_radius":1e-11})
+    _, _, info, history = solve_trbarrier(*args, constant_linear=True, ipopt_options={"initial_radius":1e-11, "modified_direct":False})
     assert info["status"] == -2 and len(history) == info["iterations"]+1
     assert [r["step"] for r in info["trace"]] == ["reject", "reject", "stop"]
+    failed = solve_trbarrier(*args, constant_linear=True)[2]
+    assert failed["status"] == -3 and failed["iterations"] == 0
+    assert failed["trace"][0]["factorizations"] == 12 and failed["trace"][0]["trials"] == 0
     # Pure dual progress at a feasible, primal-stationary iterate satisfies
     # Armijo with zero derivative and unchanged merit after a barrier decrease.
     args = ([0.], [-np.inf], [np.inf], [0., -np.inf], [0., 0.],
@@ -191,7 +246,7 @@ def test_section_three():
     info = solve_trbarrier(*args, constant_linear=True)[2]
     assert info["status"] == 0 and info["trace"][0]["step"] == "direct"
     assert info["trace"][0]["ared"] == 0.
-    info = solve_trbarrier(*problem("indefinite"))[2]
+    info = solve_trbarrier(*problem("indefinite"), ipopt_options={"modified_direct":False})[2]
     rows = info["trace"]
     assert rows[0]["step"] == "reject" and rows[1]["direct_test"] == "cg_retry"
     for r in rows[:-1]:
@@ -253,6 +308,8 @@ if __name__ == "__main__":
     test_radius_and_dual_controls()
     test_sparse_inertia_and_cached_solve()
     test_modified_direct()
+    test_equilibrated_inertia()
+    test_direct_duals_at_limit()
     for case in ("hs071", "indefinite", "infeasible"):
         check(case, options.ipopt)
     if options.reference:

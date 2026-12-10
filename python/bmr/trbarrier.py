@@ -123,10 +123,10 @@ def _factor(K, dense_limit, ordering):
                   options={"SymmetricMode": True, "Equil": False})
     except RuntimeError:
         return None, -1, "singular"
-    if not np.array_equal(lu.perm_r, lu.perm_c):
-        return None, -1, "pivoted"
     if p is None:
         ordering["p"] = np.argsort(lu.perm_c)
+    if not np.array_equal(lu.perm_r, lu.perm_c):
+        return None, -1, "pivoted"
     piv = lu.U.diagonal()
     if not np.all(np.isfinite(piv)) or np.min(abs(piv)) <= np.finfo(float).eps * max(1., _inf(K.data), _inf(lu.U.data)):
         return None, -1, "singular"
@@ -146,10 +146,9 @@ class _Projection:
         self.A = A.multiply(self.scale[:, None]).tocsr()
         self.At = self.A.T.tocsr()
         self.factor = None
-        self.gram = (self.A @ self.At).tocsc()
         if A.shape[0]:
             try:
-                self.factor = splu(self.gram)
+                self.factor = splu((self.A @ self.At).tocsc())
             except RuntimeError:
                 pass
 
@@ -171,23 +170,57 @@ class _Projection:
         return v-self.lift(self.A @ v)
 
 
-def _modified_factor(K, n, required, first_shift, dense_limit, ordering):
-    """Shift only the original primal block until the saddle inertia is correct.
+def _equilibrate(K):
+    """Symmetric Ruiz equilibration. Congruence preserves saddle inertia."""
+    T = K.copy()
+    # Explicit callback zeros are not edges for minimum-degree ordering.
+    T.eliminate_zeros()
+    D = np.ones(T.shape[0])
+    counts = np.diff(T.indptr)
+    cols = np.flatnonzero(counts)
+    for _ in range(6):
+        norm = np.zeros_like(D)
+        norm[cols] = np.maximum.reduceat(abs(T.data), T.indptr[cols])
+        active = norm > 0.
+        if np.all((norm[active] >= .9) & (norm[active] <= 1.1)):
+            break
+        scale = np.ones_like(D)
+        scale[active] = 1/np.sqrt(norm[active])
+        D *= scale
+        T.data *= scale[T.indices]
+        T.data *= np.repeat(scale, counts)
+    return T, D
 
-    In particular, a shift cannot regularize linearly dependent equality rows.
-    Bound the refactorization work so an inconclusive test returns to the TR.
+
+def _direct_system(K, n, required, H_scale, previous, dense_limit, ordering, rhs, modify):
+    """Factor a saddle system and check its solve in original coordinates.
+
+    Reuse the symmetric ordering across shifts and iterates. Start below the
+    last successful shift; try Newton again once the shift is negligible.
     """
-    shift = first_shift
+    seed = 1e-4*H_scale
+    shift = previous/3 if modify and previous/3 > 1e-8*H_scale else 0.
     attempts = []
-    for _ in range(10):
-        shifted = K + sparse.diags(np.r_[np.full(n, shift), np.zeros(K.shape[0]-n)], format="csc")
-        solve, neg, kind = _factor(shifted, dense_limit, ordering)
+    for _ in range(12 if modify else 1):
+        T = K if shift == 0. else K + sparse.diags(
+            np.r_[np.full(n, shift), np.zeros(K.shape[0]-n)], format="csc")
+        scaled, D = _equilibrate(T)
+        factor, neg, kind = _factor(scaled, dense_limit, ordering)
         attempts.append((float(shift), neg, kind))
-        if solve is not None and neg == required:
-            return shifted, solve, attempts
-        del solve
-        shift *= 8.
-    return K, None, attempts
+        if factor is not None and neg == required:
+            def solve(b):
+                return D*factor(D*b)
+            step = solve(rhs)
+            residual = rhs-T@step
+            bound = 1e-7*max(1., _inf(rhs))
+            if _inf(residual) > bound:
+                step += solve(residual)
+                residual = rhs-T@step
+            if _inf(residual) <= bound:
+                return step, solve, attempts, _inf(residual)/max(1., _inf(rhs))
+            attempts[-1] = (float(shift), neg, "linear_residual")
+        shift = max(seed, 8*shift)
+    return None, None, attempts, None
 
 
 def _normal_cg(A, residual, radius, limit):
@@ -319,19 +352,13 @@ def _curvature_step(proj, Q, b, normal, trial, radius, seed, width, grad_width):
     return normal+N @ step, seed, float(d[0])
 
 
-def _equal_duals(E, residual, projection=None):
+def _equal_duals(E, residual):
     if not E.shape[0]:
         return np.empty(0)
-    if projection is None:
-        rownorm = np.sqrt(np.asarray(E.power(2).sum(axis=1)).ravel())
-        scale = 1/np.maximum(rownorm, 1e-100)
-        T = E.multiply(scale[:, None]).tocsr()
-        gram = (T @ T.T).tocsc()
-    else:
-        m, n = E.shape
-        T = projection.A[:m, :n]
-        scale = projection.scale[:m]
-        gram = projection.gram[:m, :m]
+    rownorm = np.sqrt(np.asarray(E.power(2).sum(axis=1)).ravel())
+    scale = 1/np.maximum(rownorm, 1e-100)
+    T = E.multiply(scale[:, None]).tocsr()
+    gram = (T @ T.T).tocsc()
     rhs = -(T @ residual)
     try:
         v = splu(gram).solve(rhs)
@@ -434,7 +461,7 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
 
     The options dictionary is specific to this backend. Status 0 means KKT
     success, -1 the iteration limit, -2 radius exhaustion, and -4 the CPU
-    limit. Each trace entry describes the step starting at its iterate.
+    limit. Status -3 means no reliable inertia-corrected direction. Each trace entry describes the step starting at its iterate.
     """
     opts = ipopt_options or {}
     if hess_fn is None and not constant_linear:
@@ -480,10 +507,12 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
         choose = (z0 > 0) & (a > -mu)
         s[choose] = np.clip(mu/z0[choose], 1e-12, 1.)
     z = mu/s
+    dual_source = "warm_start" if warm_start else "initial"
     history = []
     trace = []
     profile = dict(callbacks=0., dual_fit=0., factor=0., trust=0., trials=0.)
     row_previous = {}
+    modify = opts.get("modified_direct", True)
     ordering = {}
     last_shift = 0.
     probe_width = opts.get("curvature_probe", 0)
@@ -507,12 +536,14 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
         ls_shift = None
         if fit_duals:
             if estimate_duals and (not newton_only or iteration == 0):
+                dual_source = "initial_fit" if iteration == 0 else "cg_fit"
                 projection = _Projection(A)
                 fit_y, z, ls_shift = _ls_duals(projection, g, mu, m, k)
                 fitted_here = True
                 if not newton_only and not (dual_policy == "zero_start" and iteration == 0):
                     y = fit_y
             elif not newton_only:
+                dual_source = "central_estimate"
                 z = mu/s
                 if not (dual_policy == "zero_start" and iteration == 0):
                     y = _equal_duals(E, g+B.T@z)
@@ -528,6 +559,8 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
         history.append(f)
         row = dict(iter=iteration, obj=f, primal=feas, dual=station, central_dual=central_station, mu=mu,
                    radius=radius, penalty=nu, step="stop", trials=0, cg=0, rejected_trials=0)
+        row.update(eq_norm2=float(np.linalg.norm(h)), slack_norm2=float(np.linalg.norm(a+s)),
+                   residual_norm2=float(np.linalg.norm(r)), factorizations=0, dual_source=dual_source)
         row["eq_dual_inf"] = _inf(y)
         row["eq_dual_norm"] = float(np.linalg.norm(y))
         if ls_shift is not None:
@@ -537,10 +570,10 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
         row["slack_feas"] = _inf(a+s)
         row["barrier_kkt"] = max(feas, station, _inf(s*z-mu))
         row["complementarity"] = comp
-        returned_comp = _inf(a*(mu/s))
+        returned_comp = _inf(a*z)
         if status == -2:
             break
-        if max(feas, station, comp, central_station, returned_comp, mu if k else 0.) <= tol:
+        if max(feas, station, comp, returned_comp, mu if k else 0.) <= tol:
             status = 0
             break
         if process_time()-cpu_start >= opts.get("max_cpu_time", np.inf):
@@ -571,39 +604,30 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
         else:
             K = sparse.bmat([[H,E.T,B.T],[E,sparse.csr_matrix((m,m)),None],
                              [B,None,-sparse.diags(s/z)]], format="csc")
-            solve, neg, kind = _factor(K, dense_limit, ordering)
-            row.update(inertia=neg, required=m+k, factor=kind, complementarity=comp)
-            if opts.get("modified_direct", False):
-                row["shift"] = 0.
-                if solve is None or neg != m+k:
-                    del solve
-                    initial = last_shift/3 if last_shift else 1e-4*max(1., _inf(H.data))
-                    K, solve, attempts = _modified_factor(
-                        K, n, m+k, max(1e-12, initial), dense_limit, ordering)
-                    row["refactors"] = attempts
-                    if solve is not None:
-                        last_shift, neg, _ = attempts[-1]
-                        row["shift"] = last_shift
-                else:
-                    last_shift = 0.
-            row["direct_test"] = "unreliable_factor" if solve is None else "wrong_inertia"
-            if solve is not None and neg == m+k:
-                rhs = -np.r_[dual, h, a+mu/z]
-                step = solve(rhs)
-                row["direct_test"] = "linear_residual"
-                if _inf(K@step-rhs) <= 1e-7*max(1., _inf(rhs)):
-                    row["direct_test"] = "eligible"
-                    dx = step[:n]
-                    direct = np.r_[dx, (-(a+s)-B@dx)/s]
-                    dy = step[n:n+m]
-                    dz_direct = step[n+m:]
-                    if k and opts.get("barrier_rule") == "predictor":
-                        affine = solve(-np.r_[dual, h, a])
-                        ds = -(a+s)-B@affine[:n]
-                        dz = affine[n+m:]
-                        ap = min(1., 1/max(1., (-ds/s).max()))
-                        az = min(1., 1/max(1., (-dz/z).max()))
-                        row['affine_ratio'] = float(np.clip((s+ap*ds)@(z+az*dz)/(k*mu), 0., 1.))
+            rhs = -np.r_[dual, h, a+mu/z]
+            step, solve, attempts, residual = _direct_system(
+                K, n, m+k, max(1., _inf(H.data)), last_shift, dense_limit, ordering, rhs, modify)
+            shift, neg, kind = attempts[-1]
+            row.update(inertia=attempts[0][1], required=m+k, factor=kind,
+                       refactors=attempts, factorizations=len(attempts), linear_residual=residual)
+            row["direct_test"] = "wrong_inertia" if neg >= 0 and neg != m+k else "unreliable_factor"
+            if step is not None:
+                row.update(direct_test="eligible", shift=shift)
+                dx = step[:n]
+                direct = np.r_[dx, (-(a+s)-B@dx)/s]
+                dy = step[n:n+m]
+                dz_direct = step[n+m:]
+                if k and opts.get("barrier_rule") == "predictor":
+                    affine = solve(-np.r_[dual, h, a])
+                    ds = -(a+s)-B@affine[:n]
+                    dz = affine[n+m:]
+                    ap = min(1., 1/max(1., (-ds/s).max()))
+                    az = min(1., 1/max(1., (-dz/z).max()))
+                    row['affine_ratio'] = float(np.clip((s+ap*ds)@(z+az*dz)/(k*mu), 0., 1.))
+            elif modify:
+                profile["factor"] += perf_counter()-tick
+                status = -3
+                break
         del solve
         profile['factor'] += perf_counter()-tick
         row["dual_norm"] = float(np.linalg.norm(np.r_[y,z]))
@@ -621,6 +645,7 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                 if projection is None:
                     projection = _Projection(A)
                 if estimate_duals and not newton_only and not fitted_here:
+                    dual_source = "cg_fit"
                     y, z, row["ls_shift"] = _ls_duals(projection, g, mu, m, k)
                     H = _hessian(sides, x, y, z, hess_fn, hess_struct)
                     Q = sparse.block_diag((H, sparse.diags(s*z)), format="csr")
@@ -653,11 +678,12 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                 if gain <= 0.:
                     # Increasing nu cannot enforce (3.17) for this direction.
                     row["penalty_model_fail"] = method
-                    if method == "direct":
-                        row["direct_test"] = "penalty_model"
-                    continue
-                nu = max(2*nu, 1.5*cost/gain)
-                ref = None
+                    if method == "trust":
+                        continue
+                    # Test (3.17) at each shorter direct trial before accepting.
+                else:
+                    nu = max(2*nu, 1.5*cost/gain)
+                    ref = None
             merit = F+nu*violation
             if ref is None:
                 ref = best = candidate = merit
@@ -689,7 +715,8 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                     ratio = max(ratio, (ref-mt)/(pred_sum+pred))
                 if method == "direct":
                     row["armijo_slope"] = float(derivative)
-                    sufficient = derivative <= 0. and ared >= -eta*alpha*derivative
+                    sufficient = (derivative <= 0. and ared >= -eta*alpha*derivative
+                                  and pred >= .1*nu*gain)
                 else:
                     sufficient = ratio >= eta
                 row.update(ared=float(ared), predicted=float(pred), sigma=sigma,
@@ -713,9 +740,13 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                 x, s, f, h, a = xt, st, ft, ht, at
                 if method == 'direct':
                     row["alpha_z"] = float(az)
+                    dual_source = "primal_dual_step"
+                    last_shift = shift
                     y += az*dy
                     z += az*dz_direct
                 else:
+                    # A CG step changes the model through a fresh multiplier fit.
+                    last_shift = 0.
                     fit_duals = True
                 pred_sum += pred
                 candidate_sum += pred
@@ -744,12 +775,12 @@ def solve_trbarrier(x0, lb, ub, cl, cu, obj_fn, grad_fn, con_fn, jac_fn,
                 # Record the terminal iterate on the next loop, just as on
                 # convergence and CPU/iteration limits. A rejected trial counts.
                 status = -2
-    if status != 0 and not newton_only:
-        # The certificate consumes central inequality multipliers. Refit the
-        # free multipliers for that same vector on an interrupted solve.
-        y = _equal_duals(E, g+B.T@(mu/s), projection)
-    trace[-1]["returned_dual"] = _inf(g+E.T@y+B.T@(mu/s))
-    lam, zl, zu = sides.duals(y, mu/s)
+    # Export the multipliers of the terminal iterate, including at a limit.
+    # Direct steps preserve positivity via their separate dual boundary cap.
+    trace[-1].update(returned_dual_source=dual_source, returned_dual=_inf(g+E.T@y+B.T@z),
+                     returned_complementarity=_inf(a*z),
+                     min_side_multiplier=float(np.min(z)) if k else None)
+    lam, zl, zu = sides.duals(y, z)
     info = dict(status=status, obj_val=f, mult_g=lam, mult_x_L=zl, mult_x_U=zu,
                 iterations=iteration, trace=trace, profile=profile, wall_s=perf_counter()-started)
     return x, f, info, np.array(history)
