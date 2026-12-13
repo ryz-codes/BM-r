@@ -8,7 +8,7 @@ BM-r computes lower bounds on the margin between a ReLU classifier's predicted c
 
 ## Requirements and quick start
 
-All three interfaces use double-precision IPOPT with the MUMPS linear solver. The MNIST test data and ADV, LPD and NOR model weights are bundled. Run the following examples from the repository root.
+All three interfaces default to double-precision IPOPT with the MUMPS linear solver. Python also supports Artelys Knitro. The MNIST test data and ADV, LPD and NOR model weights are bundled. Run the following examples from the repository root.
 
 **MATLAB.** Put a mexIPOPT-compatible `ipopt` MEX on the MATLAB path. Its interface is `[x, info] = ipopt(x0, funcs, options)`. In MATLAB, run
 
@@ -25,22 +25,73 @@ pkg load ipopt
 run_bm_l2
 ```
 
-**Python.** Use Python 3.9 or later with cyipopt linked to IPOPT. The editable install adds the Python dependencies and reads the data from this checkout.
+**Python — IPOPT (default, open source, no licence).** Use Python 3.9 or later with cyipopt linked to IPOPT. The editable install adds the Python dependencies and reads the data from this checkout.
 
 ```sh
 python -m pip install -e ./python
 python python/run_bm_l2.py --model ADV-MNIST --radius 1 --id 0 --certify 1
 ```
 
-Each example solves for one target of the first correctly classified image. The other example names are `run_bm_linf`, `run_bm_full_l2`, and `run_bm_full_linf`. For direct solver calls, the third output contains the objective, IPOPT status and certificate corrections. The second output is the certificate lower bound. [Python API and verification tests](python/README.md)
+**Python — Knitro (commercial; reproduces the paper’s original solver settings).** Activate the Artelys licence and set `KNITRODIR` to the Knitro installation root. From the BM-r checkout, install the Python interface shipped with that distribution and select it with `--solver knitro`. The scripts can run directly from the checkout with NumPy, SciPy and matplotlib. [Artelys installation instructions](https://www.artelys.com/app/docs/knitro/3_referenceManual/knitroPythonReference.html#setting-up-the-python-interface-from-your-knitro-distribution).
+
+```sh
+python -m pip install numpy scipy matplotlib "$KNITRODIR/Python"
+python python/run_bm_l2.py --solver knitro --model ADV-MNIST --radius 1 --id 0 --certify 1
+```
+
+For Python API calls, set `params["Solver"] = "knitro"`. This selects Knitro for BM, BM-Full and the neuron-bound subproblems. The backend uses Interior/Direct, the damped predictor-corrector barrier, exact derivatives, one thread and the original tolerances. Each rank lift transfers the previous primal and dual estimates. The released MATLAB scripts misspell the dual initialization field as `ambdaInitial`; use `WarmStartDuals=False` or the paper runner’s `--no-warm-start-duals` to compare cold-dual lifts. The adapter has been tested with a mock. A licensed Python run against Knitro 13.1 is still pending. [Knitro options](https://www.artelys.com/app/docs/knitro/3_referenceManual/userOptions.html).
+
+Each example solves for one target of the first correctly classified image. The other example names are `run_bm_linf`, `run_bm_full_l2`, and `run_bm_full_linf`. For direct solver calls, the third output contains the objective, solver status and certificate corrections. The second output is the certificate lower bound. [Python API and verification tests](python/README.md)
 
 ## Solver settings
 
-The primary preset, `monotone_warm_lift`, uses a monotone barrier with $\mu_0=10^{-3}$. Each higher rank reuses the previous primal and dual solution. This typically reaches a certificate in fewer iterations on the test models. If the staircase reaches its rank cap with $\epsilon_{\mathrm{feas}}>10^{-6}$, `adaptive_loqo` retries from the original factors using an adaptive barrier with the LOQO oracle. Different multipliers can give a tighter certificate at a similar primal objective. BM-r keeps the larger lower bound and records both attempts. IPOPT's tolerance is $10^{-6}$ and its acceptable tolerance is $10^{-3}$, with up to 1,000 iterations per BM rank and 10,000 per neuron-bound solve. Set `Preset` and `FallbackPreset` to choose other policies.
+The primary IPOPT preset, `monotone_warm_lift`, uses a monotone barrier with $\mu_0=10^{-3}$. Each higher rank reuses the previous primal and dual solution. This typically reaches a certificate in fewer iterations on the test models. If the staircase reaches its rank cap with $\epsilon_{\mathrm{feas}}>10^{-6}$, `adaptive_loqo` retries from the original factors using an adaptive barrier with the LOQO oracle. Different multipliers can give a tighter certificate at a similar primal objective. BM-r keeps the larger lower bound and records both attempts. IPOPT's tolerance is $10^{-6}$ and its acceptable tolerance is $10^{-3}$, with up to 1,000 iterations per BM rank and 10,000 per neuron-bound solve. Set `Preset` and `FallbackPreset` to choose other policies.
 
 The optional `monotone_gentle_lift` preset grows the Hessian shift more gently (`perturb_inc_fact=1.5`, `perturb_inc_fact_first=2.0`). It starts at $\mu_0=10^{-3}$ and warm-starts lifted ranks at $\mu_0=10^{-5}$. On ADV $\ell_2$, it used 181 iterations for image 0 at radius 1 (target offset 1) and 114, 107 and 145 for image 1 at radius 0.5 (offsets 9, 5 and 6). The default used 238, 212, 194 and 200 iterations on those cases, respectively. On the first 10 ADV images at radius 1, both presets certified all 63 class solves attempted after PGD screening. Total iterations including retries fell from 21,069 to 13,623 (35%). A wall-time gain has yet to be established.
 
 ## Reproducing the paper
+
+### Four single-target Knitro comparisons
+
+These commands use zero-based image indices, target offsets and one class worker. Each JSON file gives the objective, lower bound, status and iteration count by rank for every selected offset. Compare the lower bounds first. Random initial factors differ between Python and MATLAB.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+python python/bench_paper.py --solver knitro --mode bm --models ADV --norm l2 \
+  --radii 1 --first-image 0 --certify 1 --max-images 1 --seed 0 --class-workers 1 \
+  --workers 1 --no-skip-attacked --out results/knitro-radius1.json
+python python/bench_paper.py --solver knitro --mode bm --models ADV --norm l2 \
+  --radii 0.5 --first-image 1 --certify 9 5 6 --max-images 1 --seed 0 --class-workers 1 \
+  --workers 1 --no-skip-attacked --out results/knitro-radius05.json
+```
+
+| Image | Radius | Target offset | MATLAB Knitro 13.1 iterations by rank | MATLAB lower bound |
+|---:|---:|---:|---|---:|
+| 0 | 1 | 1 | 131 + 28 | 6.13154205 |
+| 1 | 0.5 | 9 | 113 + 40 + 143 + 120 | 3.27973734 |
+| 1 | 0.5 | 5 | 147 + 111 + 75 | 10.45082346 |
+| 1 | 0.5 | 6 | 185 + 85 + 95 | 2.52655513 |
+
+To compare the new outputs with those logs, run this from the same directory. The last column is the Python lower bound minus the logged MATLAB lower bound.
+
+```sh
+python - <<'PYTHON'
+import json
+from pathlib import Path
+
+reference = {(0, 1): 6.13154205, (1, 9): 3.27973734, (1, 5): 10.45082346, (1, 6): 2.52655513}
+print("image offset status iterations       f_BM          lb          difference")
+for name in ("knitro-radius1", "knitro-radius05"):
+    image = json.loads(Path(f"results/{name}.json").read_text())["settings"][0]["images"][0]
+    for row in image["classes"]:
+        if row["status"] is not None:
+            key = (image["image_id"], row["certify"])
+            delta = None if row["lb"] is None else row["lb"] - reference[key]
+            print(*key, row["status"], row["iters"], row["bm"], row["lb"], delta)
+PYTHON
+```
+
+IPOPT and the original MATLAB Knitro runs certified the same four targets, with small differences in the lower bounds. The default IPOPT preset used a comparable number of iterations overall. The optional `monotone_gentle_lift` used fewer than the default on all four. On the radius-1 reference solve, IPOPT with MUMPS took 82 s for 238 iterations on one Ryzen core under load. Knitro 13.1 with MA57 took 23 s for 159 iterations on an M1 Pro. IPOPT took more time per iteration in that comparison. These are per-target measurements on different machines.
 
 ### Tightness curves
 

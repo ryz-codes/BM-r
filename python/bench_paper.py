@@ -121,13 +121,16 @@ def solve_class(solver, W, b, image, label, offset, radius, params):
     finally:
         ipopt_common.DIAG = None
     iterations = [int(h["iter"]) for h in history]
-    return dict(wall_s=perf_counter()-start, status=int(fopt["status"]), bm=finite(fopt["bm"]), lb=finite(lb),
+    result = dict(wall_s=perf_counter()-start, status=int(fopt["status"]), bm=finite(fopt["bm"]), lb=finite(lb),
                 epsilon_feas=finite(fopt["epsilon_feas"]), epsilon_gap=finite(fopt["epsilon_gap"]),
                 fallback_ran=fopt["fallback_ran"], fallback_preset=fopt["fallback_preset"],
                 selected_attempt=fopt["selected_attempt"],
                 attempts=[dict(a, lb=finite(a["lb"]), epsilon_feas=finite(a["epsilon_feas"]))
                           for a in fopt["attempts"]],
                 ranks=[int(h["r"]) for h in history], iters=iterations, total_iters=sum(iterations))
+    if "knitro_status" in fopt:
+        result["knitro_status"] = fopt["knitro_status"]
+    return result
 
 
 def successful(row):
@@ -181,14 +184,14 @@ def run_image(item, *, W, b, radius, norm, args, model="network"):
             if method == "bm_full":
                 fn = get_bound_l2 if norm == "l2" else get_bound_linf
                 ub, lb = fn(W[:-1], b[:-1], image, radius, do_print=False, workers=args.workers,
-                            ipopt_options=args.ipopt_options, seed=seeds[0], preset=args.preset)
+                            ipopt_options=args.ipopt_options, seed=seeds[0], preset=args.preset, solver=args.solver)
                 bounds.update(UB=ub, LB=lb)
             certified = len(args.certify) == 9
             solver = getattr(bmr, method+"_"+norm)
             tasks = []
             for offset in args.certify:
                 j = offset-1
-                p = dict(bounds, Preset=args.preset, Display=False, Seed=seeds[j], IpoptOptions=args.ipopt_options,
+                p = dict(bounds, Solver=args.solver, Preset=args.preset, Display=False, Seed=seeds[j], IpoptOptions=args.ipopt_options,
                          FallbackPreset=args.fallback_preset, WarmStartDuals=args.warm_start_duals,
                          InitU0=activations(W, b, points[j]))
                 if args.diag_prefix:
@@ -271,6 +274,7 @@ def main():
     p.add_argument("--norm", choices=("l2", "linf", "both"), default="both")
     p.add_argument("--max-images", type=int, help="default 1000, or 10 for tightness")
     p.add_argument("--workers", type=int, default=1, help="image workers for PGD/BM or bound workers for BM-Full")
+    p.add_argument("--solver", choices=("ipopt", "knitro"), default="ipopt")
     p.add_argument("--ipopt-options", type=json.loads, default={}, help="JSON object of IPOPT overrides (BM and neuron-bound solves)")
     p.add_argument("--warm-start-duals", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--early-stop", action=argparse.BooleanOptionalAction, default=False,
@@ -306,7 +310,14 @@ def main():
         p.error("image and worker counts must be positive and seed nonnegative")
     if not isinstance(args.ipopt_options, dict) or not set(args.models) <= RADII["l2"].keys():
         p.error("expected an IPOPT options object and models ADV, LPD or NOR")
-    args.ipopt_options, args.warm_start_duals = solver_options(args.preset, args.ipopt_options, args.warm_start_duals)
+    if args.solver == "knitro":
+        if args.ipopt_options or args.diag_prefix:
+            p.error("--ipopt-options and --diag-prefix require --solver ipopt")
+        args.preset = args.fallback_preset = None
+        if args.warm_start_duals is None:
+            args.warm_start_duals = True
+    else:
+        args.ipopt_options, args.warm_start_duals = solver_options(args.preset, args.ipopt_options, args.warm_start_duals)
     if args.fallback_preset == "none":
         args.fallback_preset = None
     if args.radii:

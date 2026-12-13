@@ -25,7 +25,7 @@ class PaperProtocol(TestCase):
         self.W = [rng.normal(size=(3, 4)), rng.normal(size=(10, 3))]
         self.b = [np.array([1., -.1, .3]), rng.normal(size=10)]
         self.image = np.array([0., .2, .9, 1.])
-        self.args = SimpleNamespace(mode="bm", pgd_protocol="repository", workers=1, seed=3,
+        self.args = SimpleNamespace(mode="bm", solver="ipopt", pgd_protocol="repository", workers=1, seed=3,
                                     ipopt_options={}, warm_start_duals=False, no_early_stop=False,
                                     preset="default", diag_prefix=None, fallback_preset=None, skip_attacked=True, certify=list(range(1, 10)), class_workers=1)
 

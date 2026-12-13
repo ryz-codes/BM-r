@@ -6,8 +6,7 @@ import os
 
 import numpy as np
 
-from ._relaxation import build_model
-from .ipopt_common import default_ipopt_options
+from ._relaxation import build_model, solve_options
 from .presets import BM_PRESETS, DEFAULT_FALLBACK, DEFAULT_PRESET, solver_options
 
 
@@ -27,7 +26,7 @@ def check_inputs(weight, bias, cost, image, radius, params=None):
     p = dict(Offset=0., UB=np.full(nx, np.inf), LB=np.full(nx, -np.inf),
              Debug=False, Display=True, MaxIterations=None, Seed=None,
              InitU0=None, InitV0=None, StartSearchRank=ell+1, MaxSearchRank=ell+6,
-             Preset=DEFAULT_PRESET, IpoptOptions={}, LiftIpoptOptions={},
+             Solver="ipopt", Preset=DEFAULT_PRESET, IpoptOptions={}, LiftIpoptOptions={},
              WarmStartDuals=None, FallbackPreset=DEFAULT_FALLBACK)
     names = {name.lower(): name for name in p}
     for key, value in (params or {}).items():
@@ -35,14 +34,21 @@ def check_inputs(weight, bias, cost, image, radius, params=None):
         if name is None:
             raise ValueError(f"Unknown parameter {key}")
         p[name] = value
+    if p["Solver"] not in ("ipopt", "knitro"):
+        raise ValueError("Solver must be 'ipopt' or 'knitro'")
     if p["FallbackPreset"] is not None and (
             not isinstance(p["FallbackPreset"], str) or p["FallbackPreset"] not in BM_PRESETS):
         raise ValueError(f"Unknown fallback preset {p['FallbackPreset']!r}")
     for key in ("IpoptOptions", "LiftIpoptOptions"):
         if not isinstance(p[key], dict):
             raise ValueError(f"{key} must be a dictionary")
-    p["IpoptOptions"], p["WarmStartDuals"] = solver_options(p["Preset"], p["IpoptOptions"], p["WarmStartDuals"])
-    p["LiftIpoptOptions"] = BM_PRESETS[p["Preset"]].get("LiftIpoptOptions", {}) | p["LiftIpoptOptions"]
+    if p["Solver"] == "knitro":
+        p["FallbackPreset"] = None
+        if p["WarmStartDuals"] is None:
+            p["WarmStartDuals"] = True
+    else:
+        p["IpoptOptions"], p["WarmStartDuals"] = solver_options(p["Preset"], p["IpoptOptions"], p["WarmStartDuals"])
+        p["LiftIpoptOptions"] = BM_PRESETS[p["Preset"]].get("LiftIpoptOptions", {}) | p["LiftIpoptOptions"]
     for key in ("Debug", "Display", "WarmStartDuals"):
         if not isinstance(p[key], (bool, np.bool_)):
             raise ValueError(f"{key} must be boolean")
@@ -170,8 +176,7 @@ def _lp(weight, bias, cost, image, radius, params, norm):
     *args, p, _, _ = check_inputs(weight, bias, cost, image, radius, params)
     model = build_model(*args, p, norm, True, True, 1)
     x0, pgd = initial_activations(*args, p, norm, np.random.default_rng(p["Seed"]))
-    limit = 10000 if p["MaxIterations"] is None else p["MaxIterations"]
-    options = default_ipopt_options(limit, p["Display"], p["IpoptOptions"])
+    options = solve_options(p, 10000)
     x, f, info, hist = model.solve(x0, options, p["Debug"])
     if p["Display"]:
         model.report_kkt(x, info["mult_g"])
@@ -195,7 +200,7 @@ def _bound_batch(task):
         for cost in (-row, row):
             _, value, info = _lp(W, b, cost, image, radius, p, norm)
             if info["status"] not in (0, 1) or not np.isfinite(value):
-                raise RuntimeError(f"Invalid neuron bound {value}, IPOPT status {info['status']}")
+                raise RuntimeError(f"Invalid neuron bound {value}, {p['Solver']} status {info['status']}")
             pair.append(value)
         result.append(pair)
     return result
@@ -221,13 +226,13 @@ def submit_single_threaded(pool, fn, tasks):
                     os.environ[key] = value
 
 
-def _bounds(W, b, image, radius, do_print, workers, norm, ipopt_options, seed, preset):
+def _bounds(W, b, image, radius, do_print, workers, norm, ipopt_options, seed, preset, solver):
     if workers < 1:
         raise ValueError("workers must be positive")
     image = np.asarray(image, dtype=float).ravel(order="F")
     b = [np.asarray(bias, dtype=float).ravel() for bias in b]
     p = dict(Display=False, LB=np.zeros(len(image)), UB=np.ones(len(image)),
-             Preset=preset, IpoptOptions=ipopt_options or {}, Seed=seed)
+             Solver=solver, Preset=preset, IpoptOptions=ipopt_options or {}, Seed=seed)
     pool = ProcessPoolExecutor(workers, mp_context=get_context("spawn")) if workers > 1 else None
     try:
         for k, (weight, bias) in enumerate(zip(W, b)):
@@ -248,12 +253,12 @@ def _bounds(W, b, image, radius, do_print, workers, norm, ipopt_options, seed, p
     return p["UB"], p["LB"]
 
 
-def get_bound_l2(W, b, image, radius, do_print=True, workers=10, *, ipopt_options=None, seed=None, preset=DEFAULT_PRESET):
-    return _bounds(W, b, image, radius, do_print, workers, "l2", ipopt_options, seed, preset)
+def get_bound_l2(W, b, image, radius, do_print=True, workers=10, *, ipopt_options=None, seed=None, preset=DEFAULT_PRESET, solver="ipopt"):
+    return _bounds(W, b, image, radius, do_print, workers, "l2", ipopt_options, seed, preset, solver)
 
 
-def get_bound_linf(W, b, image, radius, do_print=True, workers=10, *, ipopt_options=None, seed=None, preset=DEFAULT_PRESET):
-    return _bounds(W, b, image, radius, do_print, workers, "linf", ipopt_options, seed, preset)
+def get_bound_linf(W, b, image, radius, do_print=True, workers=10, *, ipopt_options=None, seed=None, preset=DEFAULT_PRESET, solver="ipopt"):
+    return _bounds(W, b, image, radius, do_print, workers, "linf", ipopt_options, seed, preset, solver)
 
 
 def _plot(image, adv, label, attacked):

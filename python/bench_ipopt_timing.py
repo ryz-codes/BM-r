@@ -13,6 +13,7 @@ import numpy as np
 
 from bmr import bm_l2, bm_linf
 from bmr import ipopt_common
+from bmr.knitro_common import knitro_options
 from bmr.mnist import load_dataset, load_model
 from bmr.presets import BM_PRESETS, MONOTONE
 from bmr.utils import get_arguments, initial_activations
@@ -63,7 +64,7 @@ def case_tag(case):
     return f"{model}_{norm}_rho{radius:g}_img{image_id}_cls{target}"
 
 
-def run_case(case, network, presets, seed, outdir, state):
+def run_case(case, network, presets, seed, outdir, state, backend="ipopt"):
     model, norm, radius, image_id, target = case
     W, b, X, y = network
     label = int(y[image_id])
@@ -89,10 +90,11 @@ def run_case(case, network, presets, seed, outdir, state):
             return
         tag = f"{case_tag(case)}__{name}"
         diag = dict(rows=[], solve=0, t0=perf_counter(), prefix=os.path.join(outdir, tag))
-        ipopt_common.DIAG = diag
+        ipopt_common.DIAG = diag if backend == "ipopt" else None
         start = perf_counter()
         try:
-            _, lb, fopt, hist = solver(w, bias, c, image, radius, p | PRESETS[name])
+            policy = PRESETS[name] if backend == "ipopt" else {"WarmStartDuals": True}
+            _, lb, fopt, hist = solver(w, bias, c, image, radius, dict(p, Solver=backend) | policy)
         except (ValueError, RuntimeError, FloatingPointError) as err:
             print(fmt.format(name, "error", "-", "-", f"{perf_counter()-start:.3f}", "-", "-", "-", "-"), flush=True)
             print(f"{name}: {err}", file=sys.stderr, flush=True)
@@ -102,16 +104,19 @@ def run_case(case, network, presets, seed, outdir, state):
         elapsed = perf_counter()-start
         state["cpu"] += elapsed
         rows = diag["rows"]
+        if backend == "knitro":
+            rows = [dict(rank=h["r"], iter=i, obj=float(value)) for h in hist
+                    for i, value in enumerate(h["bm"]) if np.isfinite(value)]
         finals = [parse_ipopt_log(f"{diag['prefix']}_solve{k}.ipopt.log")
                   for k in range(1, diag["solve"]+1)]
         with open(os.path.join(outdir, tag+".jsonl"), "w") as fh:
             for row in rows:
                 fh.write(json.dumps(row)+"\n")
-        summary = dict(case=list(case), preset=name, seed=seed, status=fopt["status"],
+        summary = dict(case=list(case), solver=backend, preset=name, seed=seed, status=fopt["status"],
                        ranks=[h["r"] for h in hist], iters=[h["iter"] for h in hist],
                        wall_s=elapsed, bm=fopt["bm"], lb=lb, eps_feas=fopt["epsilon_feas"],
                        eps_gap=fopt["epsilon_gap"], final_tables=finals,
-                       options={k: v for k, v in (PRESETS[name].get("IpoptOptions") or {}).items()})
+                       options=policy.get("IpoptOptions", {}) if backend == "ipopt" else knitro_options(1000, False))
         with open(os.path.join(outdir, tag+".summary.json"), "w") as fh:
             json.dump(summary, fh, indent=1)
         ranks = ",".join(str(h["r"]) for h in hist)
@@ -125,12 +130,16 @@ def run_case(case, network, presets, seed, outdir, state):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--include-linf", action="store_true")
-    parser.add_argument("--presets", nargs="+", choices=PRESETS, default=DEFAULT_PRESETS)
+    parser.add_argument("--solver", choices=("ipopt", "knitro"), default="ipopt")
+    parser.add_argument("--presets", nargs="+", choices=PRESETS)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--cases", nargs="+", help="substring filters on the case tag, e.g. NOR_l2")
     parser.add_argument("--outdir", default="diag_out")
     parser.add_argument("--cap-hours", type=float, default=1.0, help="total CPU cap across runs")
     args = parser.parse_args()
+    if args.solver == "knitro" and args.presets:
+        parser.error("--presets selects IPOPT configurations")
+    presets = args.presets or (DEFAULT_PRESETS if args.solver == "ipopt" else ("knitro",))
     cases = CASES + ([LINF_CASE] if args.include_linf else [])
     if args.cases:
         cases = [c for c in cases if any(f in case_tag(c) for f in args.cases)]
@@ -144,7 +153,7 @@ def main():
             W, b = load_model(model+"-MNIST")
             X, y = load_dataset(W, b)
             networks[model] = W, b, X[:, :count].copy(), y[:count].copy()
-        run_case(case, networks[model], args.presets, args.seed, args.outdir, state)
+        run_case(case, networks[model], presets, args.seed, args.outdir, state, args.solver)
         if state["stopped"]:
             break
 

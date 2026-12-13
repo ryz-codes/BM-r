@@ -6,12 +6,21 @@ Each complementarity row is the dot product post · (post - pre) over rank.
 import numpy as np
 from scipy import sparse
 
-from .ipopt_common import solve_ipopt, debug_grad
+from .ipopt_common import solve_ipopt, debug_grad, default_ipopt_options
+from .knitro_common import solve_knitro, knitro_options
+
+
+def solve_options(p, default_limit):
+    limit = default_limit if p["MaxIterations"] is None else p["MaxIterations"]
+    if p["Solver"] == "knitro":
+        return knitro_options(limit, p["Display"])
+    return default_ipopt_options(limit, p["Display"], p["IpoptOptions"])
 
 
 class Relaxation:
     def __init__(self, rank, c, offset, linear, cl, cu, coords, groups, center,
-                 radius, W, bias, post):
+                 radius, W, bias, post, solver="ipopt"):
+        self.solver = solver
         self.nx = len(c)
         self.nvar = rank * self.nx
         self.rank = rank
@@ -123,6 +132,8 @@ class Relaxation:
         if debug:
             print(debug_grad(self))
         inf = np.full(self.nvar, np.inf)
+        if self.solver == "knitro":
+            return solve_knitro(self, x, -inf, inf, options, warm)
         return solve_ipopt(x, -inf, inf, self.cl, self.cu, self.objective,
                            self.gradient, self.constraints, self.jacobian,
                            self.jac_struct, self.hessian, self.hess_struct,
@@ -197,4 +208,4 @@ def build_model(weight, bias, cost, image, radius, p, norm, full, lp, rank):
             and np.isfinite(linear.data).all() and not np.isnan(cu).any()):
         raise ValueError("Full relaxation requires finite preactivation bounds; use get_bound_"+norm)
     return Relaxation(rank, c, p["Offset"], linear, cl, cu, coords, groups,
-                      center, widths, W, b, post)
+                      center, widths, W, b, post, p.get("Solver", "ipopt"))

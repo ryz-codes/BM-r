@@ -1,8 +1,8 @@
 """Rank staircase and SDP certificate shared by the four BM formulations."""
 import numpy as np
 
-from ._relaxation import build_model
-from .ipopt_common import default_ipopt_options, min_eigenpair_syz
+from ._relaxation import build_model, solve_options
+from .ipopt_common import min_eigenpair_syz
 from .presets import BM_PRESETS
 from .utils import check_inputs, initial_activations
 
@@ -53,9 +53,8 @@ def _summary(result):
 
 def _attempt(args, p, norm, full, x, pgd, nx):
     rank0 = p["StartSearchRank"]
-    limit = 1000 if p["MaxIterations"] is None else p["MaxIterations"]
-    options = default_ipopt_options(limit, p["Display"], p["IpoptOptions"])
-    lift_options = options | p["LiftIpoptOptions"]
+    options = solve_options(p, 1000)
+    lift_options = options | p["LiftIpoptOptions"] if p["Solver"] == "ipopt" else options
     warm, history = None, []
     for rank in range(rank0, p["MaxSearchRank"]+1):
         model = build_model(*args, p, norm, full, False, rank)
@@ -76,6 +75,8 @@ def _attempt(args, p, norm, full, x, pgd, nx):
         iters = max(0, len(trace)-1)
         fopt = dict(pgd=pgd, bm=obj, epsilon_gap=gap, epsilon_feas=feas,
                     status=info["status"], iters=iters)
+        if "knitro_status" in info:
+            fopt["knitro_status"] = info["knitro_status"]
         history.append(dict(iter=iters, bm=trace, r=rank))
         if p["Display"]:
             model.report_kkt(x, lam)
