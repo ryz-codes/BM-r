@@ -110,15 +110,17 @@ class KnitroBackend(TestCase):
             self.assertEqual(f["knitro_status"], 0)
             self.assertEqual([a["iter"] for a in h], [2,2])
             self.assertEqual(kn.KN_new.call_count, 2)
+            kn.KN_set_con_dual_init_values.assert_not_called()
+            kn.KN_set_var_dual_init_values.assert_not_called()
+            self.assertEqual(kn.KN_set_var_primal_init_values.call_count, 2)
+            kn.reset_mock()
+            bm_l2([np.ones((1,1))], [[0.]], [1.], [.1], .1,
+                  dict(Solver="knitro", Display=False, InitU0=[.1,.1],
+                       WarmStartDuals=True, MaxSearchRank=3))
             self.assertEqual(kn.KN_set_con_dual_init_values.call_count, 1)
+            self.assertEqual(kn.KN_set_var_dual_init_values.call_count, 1)
             np.testing.assert_array_equal(kn.KN_set_var_dual_init_values.call_args.kwargs["lambdaInitVals"],
                                           [1.,1.,1.,1.,0.,0.])
-            kn.reset_mock()
-            _, _, f, _ = bm_l2([np.ones((1,1))], [[0.]], [1.], [.1], .1,
-                                dict(Solver="knitro", Display=False, InitU0=[.1,.1],
-                                     WarmStartDuals=False, MaxSearchRank=3))
-            kn.KN_set_var_dual_init_values.assert_not_called()
-            kn.KN_set_con_dual_init_values.assert_not_called()
             for bounds in (get_bound_l2, get_bound_linf):
                 kn.reset_mock()
                 bounds([np.ones((1,1))], [[0.]], [.5], .1, workers=1, solver="knitro", do_print=False)

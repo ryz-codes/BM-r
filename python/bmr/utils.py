@@ -45,7 +45,7 @@ def check_inputs(weight, bias, cost, image, radius, params=None):
     if p["Solver"] == "knitro":
         p["FallbackPreset"] = None
         if p["WarmStartDuals"] is None:
-            p["WarmStartDuals"] = True
+            p["WarmStartDuals"] = False
     else:
         p["IpoptOptions"], p["WarmStartDuals"] = solver_options(p["Preset"], p["IpoptOptions"], p["WarmStartDuals"])
         p["LiftIpoptOptions"] = BM_PRESETS[p["Preset"]].get("LiftIpoptOptions", {}) | p["LiftIpoptOptions"]

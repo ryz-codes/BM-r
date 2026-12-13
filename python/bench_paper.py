@@ -315,7 +315,7 @@ def main():
             p.error("--ipopt-options and --diag-prefix require --solver ipopt")
         args.preset = args.fallback_preset = None
         if args.warm_start_duals is None:
-            args.warm_start_duals = True
+            args.warm_start_duals = False
     else:
         args.ipopt_options, args.warm_start_duals = solver_options(args.preset, args.ipopt_options, args.warm_start_duals)
     if args.fallback_preset == "none":

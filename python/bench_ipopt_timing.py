@@ -93,7 +93,7 @@ def run_case(case, network, presets, seed, outdir, state, backend="ipopt"):
         ipopt_common.DIAG = diag if backend == "ipopt" else None
         start = perf_counter()
         try:
-            policy = PRESETS[name] if backend == "ipopt" else {"WarmStartDuals": True}
+            policy = PRESETS[name] if backend == "ipopt" else {}
             _, lb, fopt, hist = solver(w, bias, c, image, radius, dict(p, Solver=backend) | policy)
         except (ValueError, RuntimeError, FloatingPointError) as err:
             print(fmt.format(name, "error", "-", "-", f"{perf_counter()-start:.3f}", "-", "-", "-", "-"), flush=True)
