@@ -26,7 +26,8 @@ assert(isscalar(opts.FirstImage) && opts.FirstImage >= 0 && fix(opts.FirstImage)
 assert(isvector(opts.Certify) && ~isempty(opts.Certify) && all(ismember(opts.Certify,1:9)) ...
     && numel(unique(opts.Certify))==numel(opts.Certify));
 root = fileparts(mfilename('fullpath'));
-addpath(fullfile(root,'MNIST'),fullfile(root,'utils'));
+addpath(fullfile(root,'utils'));
+ipopt_bmr_path();
 opts = bm_solver_params(opts);
 if any(strcmp(model,{'ADV','LPD','NOR'})), model = [model,'-MNIST']; end
 [W,b] = load_model(model);

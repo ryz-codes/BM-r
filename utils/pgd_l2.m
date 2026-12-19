@@ -45,11 +45,9 @@ function [xopt,fopt,fval] = pgd_l2(Weight, Bias, Cost, Image, Radius, Params)
 %--------------------------------------------------------------------------
 %                      Input checks and clean
 %--------------------------------------------------------------------------
-if nargin < 6, Params = struct(); end
 [Weight, Bias, Cost, Image, Radius, Params, ell] = check_inputs(Weight, Bias, Cost, Image, Radius, Params);
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-if ~isempty(Params.Seed), rng(Params.Seed); end
 % PGD SOLVER OPTIONS
 StagnationLimit = 1e2;  % Terminate if no progress is made after this many iterations
 MaxIterations   = 1e4;  % Terminate if reach this many iterations
@@ -61,7 +59,7 @@ momentum        = 0.9;  % Momentum for SGD
 %--------------------------------------------------------------------------
 %                         Definitions functions
 %--------------------------------------------------------------------------
-ni = numel(Image);
+ni  = size(Weight{1},2);
 ub = Params.UB(1:ni);
 lb = Params.LB(1:ni);
 
@@ -91,7 +89,7 @@ function out = myproj(x)
     out = min(out,ub);
     out = max(out,lb);
     out = out - Image;
-    if Radius == 0, out(:) = 0; else, out = out / max(norm(out)/Radius,1); end
+    out = out / max(norm(out)/Radius,1);
     out = Image + out;
 end
 

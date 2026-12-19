@@ -37,6 +37,5 @@ plot(find(fval.pgd==fopt),fopt,'x','Color',Starford_Red,'MarkerSize',15,'LineWid
 set(gca,'fontsize',16)
 title('Objective Value','FontSize',20)
 xlabel('Iterations','FontSize',18)
-lgd = legend('PGD','Optimal','location','northeast');
-set(lgd,'FontSize',22);
+legend('PGD','Optimal','location','ne','FontSize',22);
 end

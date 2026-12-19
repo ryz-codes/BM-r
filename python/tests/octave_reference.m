@@ -1,7 +1,12 @@
 function octave_reference(fixture, output)
 % Write reference results for test_parity.py using the same MAT fixture.
-root = fileparts(fileparts(fileparts(mfilename('fullpath'))));
-addpath(root,fullfile(root,'utils'));
+fixture = absolute_path(fixture);
+output = absolute_path(output);
+root = fullfile(fileparts(fileparts(fileparts(mfilename('fullpath')))),'ipopt');
+addpath(fullfile(root,'utils'));
+old_folder = cd(root);
+restore = onCleanup(@() cd(old_folder)); %#ok<NASGU>
+ipopt_bmr_path();
 f = load(fixture);
 p = struct('UB',f.UB,'LB',f.LB,'InitU0',f.InitU0,'InitV0',f.InitV0, ...
     'Display',false,'StartSearchRank',size(f.InitV0,2)+1);
@@ -34,4 +39,10 @@ for name = {'bm_l2','bm_full_l2','bm_linf','bm_full_linf','lp_full_l2','lp_full_
     end
 end
 save(output,'-struct','out','-v7');
+end
+
+function p = absolute_path(p)
+if ~(numel(p) > 0 && (p(1) == '/' || p(1) == '\' || (numel(p) > 1 && p(2) == ':')))
+    p = fullfile(pwd,p);
+end
 end
