@@ -1,4 +1,4 @@
-function [UB, LB] = get_bound_linf(W,b,Image,Radius,DoPrint,Params)
+function [UB, LB] = get_bound_l2_ipopt(W,b,Image,Radius,DoPrint,Params)
 if nargin < 5; DoPrint = true; end
 if nargin < 6; Params = struct(); end
 Params.Offset   = 0;
@@ -30,8 +30,8 @@ for l = 1:ell
         pub = zeros(batchs,1); plb = zeros(batchs,1); pw = 0; 
         for batch = 1:batchs
             Cost = Cpar(batch,:)';
-            [~,pub(batch),upper_info] = lp_full_linf(Weight, Bias, -Cost, Image, Radius, Params);
-            [~,plb(batch),lower_info] = lp_full_linf(Weight, Bias,  Cost, Image, Radius, Params);
+            [~,pub(batch),upper_info] = lp_full_l2_ipopt(Weight, Bias, -Cost, Image, Radius, Params);
+            [~,plb(batch),lower_info] = lp_full_l2_ipopt(Weight, Bias,  Cost, Image, Radius, Params);
             if ~any(upper_info.status == [0 1]) || ~any(lower_info.status == [0 1]) ...
                     || ~isfinite(pub(batch)) || ~isfinite(plb(batch))
                 error('Invalid neuron bounds at layer %d (IPOPT status %d, %d)', ...

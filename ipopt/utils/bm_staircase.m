@@ -1,6 +1,6 @@
 function [U,lb,f,history] = bm_staircase(solve,pgd,W,b,c,image,radius,p)
 % Run both attempts with the same first factor, rank cap and neuron bounds.
-[W,b,c,image,radius,p,ell,n] = check_inputs(W,b,c,image,radius,p);
+[W,b,c,image,radius,p,ell,n] = check_inputs_ipopt(W,b,c,image,radius,p);
 if ~isempty(p.Seed), rng(p.Seed); end
 [u0,margin] = initial_activations(pgd,W,b,c,image,radius,p);
 v0 = p.InitV0;

@@ -1,13 +1,12 @@
-# BM-r with IPOPT (MATLAB and GNU Octave)
+# IPOPT implementations of BM-r (MATLAB and GNU Octave)
 
-This folder is an open-source version of the original MATLAB + Knitro code in the repository root. It solves the same BM and BM-Full problems with the same rank staircase and certificate, using IPOPT instead of Knitro. The original code is unchanged.
+This folder holds the open-source IPOPT versions of the BM and BM-Full solvers and the utilities they need (`bm_l2_ipopt.m`, `get_bound_l2_ipopt.m`, ...). They solve the same problems with the same rank staircase and certificate as the original Knitro code in the repository root.
 
-The file names match the original ones (`bm_l2.m`, `run_bm_l2.m`, `utils/get_bound_l2.m`, ...). MATLAB and Octave resolve functions in the current folder first, so run these scripts from this folder. Each entry point calls `ipopt_bmr_path`, which puts this folder and the shared `../MNIST` data on the path and stops with an error if an original function would shadow an IPOPT one.
+Use them through the common interface at the repository root: the original functions `bm_l2`, `bm_linf`, `bm_full_l2`, `bm_full_linf`, `get_bound_l2` and `get_bound_linf` forward to these files when `Params.Solver = 'ipopt'`, or when `Params.Solver = 'auto'` (the default) and Knitro is not installed. The root `run_bm_*.m` scripts have a `Solver` line, and `bench_paper.m` runs the paper's protocols with IPOPT.
 
 ```octave
 pkg load ipopt        % Octave: prebuilt package from https://github.com/ryz-codes/ipopt-octave/releases
-cd ipopt
-run_bm_l2             % also run_bm_linf, run_bm_full_l2, run_bm_full_linf
+run_bm_l2             % from the repository root
 r = bench_paper('l2','bm','ADV',1,10);   % paper protocol, 9 classes in parallel per image
 ```
 

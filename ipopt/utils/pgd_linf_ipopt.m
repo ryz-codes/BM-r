@@ -1,19 +1,19 @@
-function [xopt,fopt,fval] = pgd_l2(Weight, Bias, Cost, Image, Radius, Params)
-% [XOPT, FOPT, FVAL] = PGD_L2(Weight, Bias, Cost, Image, Radius, Params)
+function [xopt,fopt,fval] = pgd_linf_ipopt(Weight, Bias, Cost, Image, Radius, Params)
+% [XOPT, FOPT, FVAL] = PGD_LINF(Weight, Bias, Cost, Image, Radius, Params)
 % 
-%  PGD_L2  Find a strong first-order attack for neural networks.
+%  PGD_LINF  Find a strong first-order attack for neural networks.
 % 
 %       fopt = min  <Cost, x{ell}> + Offset
 %              s.t. x{k+1} = ReLU(W{k}x{k}+b{k}) for k = 1,...,ell-1,
 %                   lb <= x{1} <= ub,
-%                   ||x{1}-Image||_2 <= Radius.
+%                   ||x{1}-Image||_inf <= Radius.
 %       
 %       where
 %           - ell is the number of layers in the neural network.
 %           - x{1} is the optimization variable
 %           - ReLU(x) = max(x,0) is the relu gate.
 % 
-% >  [XOPT] = PGD_L2(Weight, Bias, Cost, Image, Radius, Params) yields an local 
+% >  [XOPT] = PGD_LINF(Weight, Bias, Cost, Image, Radius, Params) yields an local 
 %       optimal solution to the above problem
 % 
 %       Inputs
@@ -31,9 +31,9 @@ function [xopt,fopt,fval] = pgd_l2(Weight, Bias, Cost, Image, Radius, Params)
 %       Outputs
 %           XOPT - the local optimal of x{1}.
 % 
-% >  [XOPT, FOPT] = PGD_L2(...) also returns the optimal objective value FOPT.
+% >  [XOPT, FOPT] = PGD_LINF(...) also returns the optimal objective value FOPT.
 % 
-% >  [XOPT, FOPT, FVAL] = PGD_L2(...) also store the history of objective
+% >  [XOPT, FOPT, FVAL] = PGD_LINF(...) also store the history of objective
 %       values and the number of iterations taken in the struct array FVAL. 
 %       FVAL has the following fields:
 %       (1) FVAL.pgd  - the history of objective value..
@@ -46,7 +46,7 @@ function [xopt,fopt,fval] = pgd_l2(Weight, Bias, Cost, Image, Radius, Params)
 %                      Input checks and clean
 %--------------------------------------------------------------------------
 if nargin < 6, Params = struct(); end
-[Weight, Bias, Cost, Image, Radius, Params, ell] = check_inputs(Weight, Bias, Cost, Image, Radius, Params);
+[Weight, Bias, Cost, Image, Radius, Params, ell] = check_inputs_ipopt(Weight, Bias, Cost, Image, Radius, Params);
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 if ~isempty(Params.Seed), rng(Params.Seed); end
@@ -54,7 +54,7 @@ if ~isempty(Params.Seed), rng(Params.Seed); end
 StagnationLimit = 1e2;  % Terminate if no progress is made after this many iterations
 MaxIterations   = 1e4;  % Terminate if reach this many iterations
 PrintFreq       = 1000; % Change line in command window after this many iteration
-lr              = 1e-3; % Learning rate for x
+lr              = 1e-2; % Learning rate for x
 momentum        = 0.9;  % Momentum for SGD
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
@@ -62,8 +62,8 @@ momentum        = 0.9;  % Momentum for SGD
 %                         Definitions functions
 %--------------------------------------------------------------------------
 ni = numel(Image);
-ub = Params.UB(1:ni);
-lb = Params.LB(1:ni);
+ub = min(Params.UB(1:ni),Image+Radius);
+lb = max(Params.LB(1:ni),Image-Radius);
 
 % Objective and gradient for pgd
 function [f, dx] = myobj(x)
@@ -84,15 +84,12 @@ function [f, dx] = myobj(x)
 end
 
 % Project x onto 
-% (1) ||x - Image||_2 <= Radius
+% (1) ||x - Image||_inf <= Radius
 % (2) lb <= x <= ub
 function out = myproj(x)
     out = x;
     out = min(out,ub);
     out = max(out,lb);
-    out = out - Image;
-    if Radius == 0, out(:) = 0; else, out = out / max(norm(out)/Radius,1); end
-    out = Image + out;
 end
 
 % Debug Gradient
@@ -167,9 +164,9 @@ fval.iter = iter;
 
 if Params.Display
     fprintf('<strong>Final objectives</strong>\n')
-    fprintf('Obj           : % 17.13f\n', fopt);
-    fprintf('||x-Image||_2 : % 17.13f\n', norm(xopt - Image,2));
-    fprintf('Radius        : % 17.13f\n', Radius);
+    fprintf('Obj             : % 17.13f\n', fopt);
+    fprintf('||x-Image||_inf : % 17.13f\n', norm(xopt - Image,inf));
+    fprintf('Radius          : % 17.13f\n', Radius);
     fprintf('\n') 
 end
 
@@ -193,7 +190,7 @@ function debug_grad()
     rng(seed)
 end
 function debug_proj()
-    dif1 = norm(variable-Image,2)-Radius;
+    dif1 = norm(variable-Image,inf)-Radius;
     [dif2,idx2] = max(variable-ub);
     [dif3,idx3] = max(lb-variable);
     if dif1 > 1e-6

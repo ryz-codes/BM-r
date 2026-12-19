@@ -1,4 +1,4 @@
-function [xopt,fopt,fval] = lp_full_l2(Weight, Bias, Cost, Image, Radius, Params)
+function [xopt,fopt,fval] = lp_full_l2_ipopt(Weight, Bias, Cost, Image, Radius, Params)
 % [XOPT, FOPT, FVAL] = LP_FULL_L2(Weight, Bias, Cost, Image, Radius, Params)
 % 
 % LP_FULL_L2  Use IPOPT to solve the the following linear program proposed
@@ -43,7 +43,7 @@ function [xopt,fopt,fval] = lp_full_l2(Weight, Bias, Cost, Image, Radius, Params
 %                      Input checks and clean
 %--------------------------------------------------------------------------
 if nargin < 6, Params = struct(); end
-[Weight, Bias, Cost, Image, Radius, Params, ell, n] = check_inputs(Weight, Bias, Cost, Image, Radius, Params);
+[Weight, Bias, Cost, Image, Radius, Params, ell, n] = check_inputs_ipopt(Weight, Bias, Cost, Image, Radius, Params);
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 MaxIterations = 1e4;
@@ -165,7 +165,7 @@ end
 
 % -------------------------------------------------------------------------
 % IPOPT constraint rows: linear inequalities, linear equalities, then ball.
-[x0,pgdobj] = initial_activations(@pgd_l2,Weight,Bias,Cost,Image,Radius,Params);
+[x0,pgdobj] = initial_activations(@pgd_l2_ipopt,Weight,Bias,Cost,Image,Radius,Params);
 linear = [A_lin; B_lin];
 opts.cl = [-inf(numel(b_lin),1); d_lin];
 opts.cu = [b_lin; d_lin];

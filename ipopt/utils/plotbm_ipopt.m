@@ -1,4 +1,4 @@
-function plotbm(Image, Image_adv, class_pre, class_adv, fval, fopt)
+function plotbm_ipopt(Image, Image_adv, class_pre, class_adv, fval, fopt)
 set(0, 'DefaultFigureRenderer', 'painters');
 lb1 = sprintf('Predict Number: %d',class_pre);
 lb2 = sprintf('Predict Number: %d',class_adv);

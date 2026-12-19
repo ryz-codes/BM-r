@@ -1,4 +1,4 @@
-function [Weight, Bias, Cost, Image, Radius, Params, ell, n] = check_inputs(Weight, Bias, Cost, Image, Radius, Params)
+function [Weight, Bias, Cost, Image, Radius, Params, ell, n] = check_inputs_ipopt(Weight, Bias, Cost, Image, Radius, Params)
 
 % Check "Weight" and "Bias"
 assert(iscell(Weight) && iscell(Bias), 'must provide weights and biases as cells')

@@ -1,4 +1,4 @@
-function plotpgd(Image, Image_adv, class_true, class_adv, fval, fopt)
+function plotpgd_ipopt(Image, Image_adv, class_true, class_adv, fval, fopt)
 set(0, 'DefaultFigureRenderer', 'painters');
 lb1 = sprintf('Predict Number: %d',class_true);
 lb2 = sprintf('Predict Number: %d',class_adv);

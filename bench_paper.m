@@ -26,17 +26,16 @@ assert(isscalar(opts.FirstImage) && opts.FirstImage >= 0 && fix(opts.FirstImage)
 assert(isvector(opts.Certify) && ~isempty(opts.Certify) && all(ismember(opts.Certify,1:9)) ...
     && numel(unique(opts.Certify))==numel(opts.Certify));
 root = fileparts(mfilename('fullpath'));
-addpath(fullfile(root,'utils'));
-ipopt_bmr_path();
+addpath(fullfile(root,'MNIST'),fullfile(root,'utils'),fullfile(root,'ipopt'),fullfile(root,'ipopt','utils'));
 opts = bm_solver_params(opts);
 if any(strcmp(model,{'ADV','LPD','NOR'})), model = [model,'-MNIST']; end
 [W,b] = load_model(model);
 [X,y] = load_dataset(W,b);
 n = min(max_images,numel(y)-opts.FirstImage);
 assert(n>0,'FirstImage outside correctly classified subset');
-pgd = str2func(['pgd_',norm_name]);
-get_bound = str2func(['get_bound_',norm_name]);
-if ~strcmp(mode,'pgd'), solver = [mode,'_',norm_name]; end
+pgd = str2func(['pgd_',norm_name,'_ipopt']);
+get_bound = str2func(['get_bound_',norm_name,'_ipopt']);
+if ~strcmp(mode,'pgd'), solver = [mode,'_',norm_name,'_ipopt']; end
 
 result = struct('options',opts,'model',model,'norm',norm_name,'mode',mode,'radius',radius, ...
                 'pgd_protocol',opts.PgdProtocol,'seed',opts.Seed,'robust',0,'unknown',0,'not_robust',0);

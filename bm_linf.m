@@ -33,6 +33,15 @@ function [Uopt,lb,fopt,fval] = bm_linf(Weight, Bias, Cost, Image, Radius, Params
 %--------------------------------------------------------------------------
 %                      Input checks and clean
 %--------------------------------------------------------------------------
+% Solver selection (Params.Solver = 'knitro', 'ipopt' or 'auto'); see utils/bmr_use_ipopt.m
+if nargin >= 6
+    [use_ipopt, Params] = bmr_use_ipopt(Params);
+    if use_ipopt
+        [Uopt,lb,fopt,fval] = bm_linf_ipopt(Weight, Bias, Cost, Image, Radius, Params);
+        return
+    end
+end
+
 [Weight, Bias, Cost, Image, Radius, Params, ell, n] = check_inputs(Weight, Bias, Cost, Image, Radius, Params);
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%

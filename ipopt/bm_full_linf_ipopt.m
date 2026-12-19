@@ -1,4 +1,4 @@
-function [Uopt,lb,fopt,fval] = bm_full_linf(Weight, Bias, Cost, Image, Radius, Params)
+function [Uopt,lb,fopt,fval] = bm_full_linf_ipopt(Weight, Bias, Cost, Image, Radius, Params)
 % [UOPT, LB, FOPT, FVAL] = BM_FULL_LINF(Weight, Bias, Cost, Image, Radius, Params)
 % 
 % BM_FULL_LINF  Use IPOPT to solve (BM-Full-linf), which is a rank-r restricted SDP
@@ -26,7 +26,7 @@ function [Uopt,lb,fopt,fval] = bm_full_linf(Weight, Bias, Cost, Image, Radius, P
 %       (2) FVAL.bm   - the history of objective values of rank-r BurerMonteiro reformulation.
 %       (3) FVAL.r    - the search rank r.
 % 
-% See https://arxiv.org/abs/2211.17244 and bm_l2.m for more details.
+% See https://arxiv.org/abs/2211.17244 and bm_l2_ipopt.m for more details.
 
 % Author: Hong-Ming Chiu (hmchiu2@illinois.edu)
 % Date:   15 Aug 2023
@@ -35,7 +35,7 @@ function [Uopt,lb,fopt,fval] = bm_full_linf(Weight, Bias, Cost, Image, Radius, P
 %                      Input checks and clean
 %--------------------------------------------------------------------------
 if nargin < 6, Params = struct(); end
-[Uopt,lb,fopt,fval] = bm_staircase(@solve_once,@pgd_linf,Weight,Bias,Cost,Image,Radius,Params);
+[Uopt,lb,fopt,fval] = bm_staircase(@solve_once,@pgd_linf_ipopt,Weight,Bias,Cost,Image,Radius,Params);
 end
 
 function [Uopt,lb,fopt,fval] = solve_once(Weight,Bias,Cost,Image,Radius,ell,n,uV0,margin,feas_tol,Params)

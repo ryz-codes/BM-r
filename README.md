@@ -10,7 +10,7 @@
 }
 ```
 
-> **Open-source versions:** MATLAB/Octave + IPOPT in [`ipopt/`](ipopt/) and Python with IPOPT or Knitro in [`python/`](python/). See [Additions](#additions-open-source-ipopt-versions-and-python) below. The original MATLAB + Knitro code is unchanged.
+> **Open-source option:** the same scripts and functions also run with IPOPT in MATLAB or GNU Octave (`Params.Solver = 'ipopt'`, or automatically when Knitro is not installed), and a Python version supports IPOPT and Knitro. See [Additions](#additions-open-source-ipopt-versions-and-python) below. The original MATLAB + Knitro code path is unchanged.
 <!-- ## Table of Contents
 * [Intorduction](#intorduction)
 * [Directory Tree](#directory-tree)
@@ -73,33 +73,34 @@ MIT License
 
 ## Additions: open-source IPOPT versions and Python
 
-The original MATLAB + Knitro implementation above (`bm_*.m`, `run_bm_*.m`, `utils/`, `knitro.opt`) is unchanged, so the paper's runs can be reproduced exactly with a Knitro licence. The following are additions:
+The original MATLAB + Knitro implementation is unchanged and remains the code path whenever Knitro is selected, so the paper's runs can be reproduced exactly with a Knitro licence. The additions are:
 
-| Folder | Language | Solver |
+| Where | Language | Solver |
 |---|---|---|
-| repository root (original) | MATLAB | Knitro |
-| `ipopt/` | MATLAB or GNU Octave | IPOPT (open source) |
+| repository root: `bm_*.m`, `get_bound_*.m`, `run_bm_*.m` | MATLAB or GNU Octave | `Params.Solver = 'knitro'` (original), `'ipopt'` (open source), or `'auto'` (default: Knitro if `knitro_nlp` is installed, otherwise IPOPT) |
+| `ipopt/` | MATLAB or GNU Octave | the IPOPT implementations (`bm_l2_ipopt.m`, ...), called through the root functions |
+| `bench_paper.m` | MATLAB or GNU Octave | the paper's tightness and timing protocols with IPOPT |
 | `python/` | Python | IPOPT by default (open source); Knitro optional |
+
+The root functions keep their names, signatures and outputs. The only changes to original files are a few lines that read `Params.Solver` (through `utils/bmr_use_ipopt.m`) and forward to the IPOPT version when it is selected, an optional `Params` argument for `get_bound_l2` and `get_bound_linf`, and a `Solver` line in each `run_bm_*.m` script.
 
 ### Requirements and quick start
 
 The IPOPT versions use double-precision IPOPT with the MUMPS linear solver. Python also supports Artelys Knitro. The MNIST test data and ADV, LPD and NOR model weights are shared with the original code.
 
-**MATLAB + IPOPT (`ipopt/`).** Put a mexIPOPT-compatible `ipopt` MEX on the MATLAB path. Its interface is `[x, info] = ipopt(x0, funcs, options)`. The folder has the same file names as the original code, so run it from inside the folder (each script checks that it uses the IPOPT versions):
+**MATLAB + IPOPT.** Put a mexIPOPT-compatible `ipopt` MEX on the MATLAB path. Its interface is `[x, info] = ipopt(x0, funcs, options)`. From the repository root, set `Solver = 'ipopt'` in a `run_bm_*.m` script (or leave `'auto'` without Knitro installed), or pass `Params.Solver = 'ipopt'` to `bm_l2` and the other functions:
 
 ```matlab
 which ipopt
-cd ipopt
 run_bm_l2
 ```
 
-**GNU Octave + IPOPT (`ipopt/`).** Install IPOPT from your package manager (`sudo apt install octave coinor-libipopt-dev`, `brew install octave ipopt`, conda-forge `ipopt`, or the official Windows ZIP), then install the prebuilt [ipopt-octave](https://github.com/ryz-codes/ipopt-octave) package for your platform from its [releases](https://github.com/ryz-codes/ipopt-octave/releases). No compiler is needed.
+**GNU Octave + IPOPT.** Install IPOPT from your package manager (`sudo apt install octave coinor-libipopt-dev`, `brew install octave ipopt`, conda-forge `ipopt`, or the official Windows ZIP), then install the prebuilt [ipopt-octave](https://github.com/ryz-codes/ipopt-octave) package for your platform from its [releases](https://github.com/ryz-codes/ipopt-octave/releases). No compiler is needed.
 
 ```octave
 pkg install ipopt-0.2.0-linux-x86_64.tar.gz   % or the macos-arm64 / windows-x86_64 archive
 pkg load ipopt
-cd ipopt
-run_bm_l2
+run_bm_l2          % Knitro is not available in Octave, so 'auto' selects IPOPT
 ```
 
 **Python — IPOPT (default, open source, no licence).** Use Python 3.9 or later with cyipopt linked to IPOPT. The editable install adds the Python dependencies and reads the data from this checkout.
@@ -199,7 +200,7 @@ python python/bench_paper.py --mode bm_full --norm both --max-images 1000 --seed
   --class-workers 9 --workers 9 --skip-attacked --no-early-stop --out results/tables-bm-full.json
 ```
 
-For the same timing protocol in MATLAB or Octave, run `r = bench_paper('l2','bm','ADV',1,10)` from the `ipopt/` folder. Use `'bm_full'` for BM-Full. MATLAB uses a Parallel Computing Toolbox process pool. Octave launches independent `octave-cli` processes on POSIX systems. The Python JSON and MATLAB/Octave result struct report the settings, per-image times, per-target ranks and iterations, and which attempts ran.
+For the same timing protocol in MATLAB or Octave, run `r = bench_paper('l2','bm','ADV',1,10)` from the repository root. Use `'bm_full'` for BM-Full. MATLAB uses a Parallel Computing Toolbox process pool. Octave launches independent `octave-cli` processes on POSIX systems. The Python JSON and MATLAB/Octave result struct report the settings, per-image times, per-target ranks and iterations, and which attempts ran.
 
 #### Results
 

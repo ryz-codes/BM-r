@@ -1,12 +1,7 @@
 function octave_reference(fixture, output)
 % Write reference results for test_parity.py using the same MAT fixture.
-fixture = absolute_path(fixture);
-output = absolute_path(output);
-root = fullfile(fileparts(fileparts(fileparts(mfilename('fullpath')))),'ipopt');
-addpath(fullfile(root,'utils'));
-old_folder = cd(root);
-restore = onCleanup(@() cd(old_folder)); %#ok<NASGU>
-ipopt_bmr_path();
+root = fileparts(fileparts(fileparts(mfilename('fullpath'))));
+addpath(fullfile(root,'MNIST'),fullfile(root,'utils'),fullfile(root,'ipopt'),fullfile(root,'ipopt','utils'));
 f = load(fixture);
 p = struct('UB',f.UB,'LB',f.LB,'InitU0',f.InitU0,'InitV0',f.InitV0, ...
     'Display',false,'StartSearchRank',size(f.InitV0,2)+1);
@@ -17,7 +12,7 @@ if isfield(p,'WarmStartDuals'), p.WarmStartDuals = logical(p.WarmStartDuals); en
 out = struct();
 args = {f.Weight, f.Bias, f.Cost, f.Image, f.Radius, p};
 for name = {'bm_l2','bm_full_l2','bm_linf','bm_full_linf','lp_full_l2','lp_full_linf'}
-    solver = str2func(name{1});
+    solver = str2func([name{1},'_ipopt']);
     prefix = [name{1},'_'];
     if strncmp(name{1},'bm',2)
         [U,lb,s,h] = solver(args{:});
@@ -39,10 +34,4 @@ for name = {'bm_l2','bm_full_l2','bm_linf','bm_full_linf','lp_full_l2','lp_full_
     end
 end
 save(output,'-struct','out','-v7');
-end
-
-function p = absolute_path(p)
-if ~(numel(p) > 0 && (p(1) == '/' || p(1) == '\' || (numel(p) > 1 && p(2) == ':')))
-    p = fullfile(pwd,p);
-end
 end

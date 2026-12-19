@@ -11,6 +11,7 @@ model_name = 'ADV-MNIST';
 Radius = 1;         % Attack radius
 id = 1;             % Pick a image to certify
 certify = 1;        % certify the class = mod(class_truth+certify,10) is safe
+Solver = 'auto';    % 'knitro' (original), 'ipopt' (open source) or 'auto' (Knitro if installed)
 
 % Load model weights and correctly classified MNIST images
 [W,b] = load_model(model_name);  % Load model weights
@@ -18,6 +19,7 @@ certify = 1;        % certify the class = mod(class_truth+certify,10) is safe
 
 % Solve BM-r using general purpose solver
 [Weight, Bias, Cost, Image, Params] = get_arguments(W,b,X,y,id,certify);
+Params.Solver = Solver;
 [xopt,~,fopt,fval] = bm_l2(Weight, Bias, Cost, Image, Radius, Params);
 
 

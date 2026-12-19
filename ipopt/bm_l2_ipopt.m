@@ -1,4 +1,4 @@
-function [Uopt,lb,fopt,fval] = bm_l2(Weight, Bias, Cost, Image, Radius, Params)
+function [Uopt,lb,fopt,fval] = bm_l2_ipopt(Weight, Bias, Cost, Image, Radius, Params)
 % [UOPT, LB, FOPT, FVAL] = BM_L2(Weight, Bias, Cost, Image, Radius, Params)
 % 
 % BM_L2  Use IPOPT to solve (BM-l2), which is a rank-r restricted SDP
@@ -77,7 +77,7 @@ function [Uopt,lb,fopt,fval] = bm_l2(Weight, Bias, Cost, Image, Radius, Params)
 %                      Input checks and clean
 %--------------------------------------------------------------------------
 if nargin < 6, Params = struct(); end
-[Uopt,lb,fopt,fval] = bm_staircase(@solve_once,@pgd_l2,Weight,Bias,Cost,Image,Radius,Params);
+[Uopt,lb,fopt,fval] = bm_staircase(@solve_once,@pgd_l2_ipopt,Weight,Bias,Cost,Image,Radius,Params);
 end
 
 function [Uopt,lb,fopt,fval] = solve_once(Weight,Bias,Cost,Image,Radius,ell,n,uV0,margin,feas_tol,Params)

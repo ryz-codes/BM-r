@@ -1,5 +1,10 @@
-function [UB, LB] = get_bound_l2(W,b,Image,Radius,DoPrint)
+function [UB, LB] = get_bound_l2(W,b,Image,Radius,DoPrint,Params)
 if nargin < 5; DoPrint = true; end
+% Solver selection (Params.Solver = 'knitro', 'ipopt' or 'auto'); see utils/bmr_use_ipopt.m
+if nargin < 6; Params = struct(); end
+[use_ipopt, Params] = bmr_use_ipopt(Params);
+if use_ipopt; [UB, LB] = get_bound_l2_ipopt(W,b,Image,Radius,DoPrint,Params); return; end
+clear Params
 Params.Offset   = 0;
 Params.UB = ones(numel(Image),1);
 Params.LB = zeros(numel(Image),1);
